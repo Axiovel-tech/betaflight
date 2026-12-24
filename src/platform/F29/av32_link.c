@@ -29,6 +29,10 @@
 
 #include "av32_link.h"
 
+// The messages have 16-bit fields but are copied as words. Without this attribute the
+// compiler may move a field access across the copy.
+typedef uint32_t __attribute__((may_alias)) messageWord_t;
+
 static av32_if_cmd_box_t *commandBox;
 static const av32_if_status_box_t *statusBox;
 static uint32_t epoch;
@@ -61,7 +65,7 @@ FAST_CODE static uint32_t crcUpdate(uint32_t crc, uint32_t word)
 
 // Both message types are whole numbers of 32-bit words and end with the checksum.
 // Copy and checksum are one loop, so the checksum covers exactly what was copied.
-FAST_CODE static uint32_t copyWithCrc(volatile uint32_t *to, const volatile uint32_t *from, size_t size)
+FAST_CODE static uint32_t copyWithCrc(volatile messageWord_t *to, const volatile messageWord_t *from, size_t size)
 {
     uint32_t crc = 0xFFFFFFFF;
     for (size_t i = 0; i < size / sizeof(uint32_t); i++) {
@@ -121,7 +125,7 @@ FAST_CODE void av32LinkSend(av32_if_cmd_t *command, uint32_t now)
 
     const uint32_t next = (commandBox->current & 1) ^ 1;
     volatile av32_if_cmd_t *slot = &commandBox->slot[next];
-    slot->crc = copyWithCrc((volatile uint32_t *)slot, (const uint32_t *)command, offsetof(av32_if_cmd_t, crc));
+    slot->crc = copyWithCrc((volatile messageWord_t *)slot, (const messageWord_t *)command, offsetof(av32_if_cmd_t, crc));
 
     // The message must be in memory before the index points to it
     f29MemoryBarrierAt(&slot->crc);
@@ -155,7 +159,7 @@ FAST_CODE bool av32LinkReceive(av32_if_status_t *status, uint32_t now, uint32_t 
     for (int attempt = 0; attempt < 2; attempt++) {
         const volatile av32_if_status_t *slot = &statusBox->slot[statusBox->current & 1];
         av32_if_status_t copy;
-        copy.crc = copyWithCrc((uint32_t *)&copy, (const volatile uint32_t *)slot, offsetof(av32_if_status_t, crc));
+        copy.crc = copyWithCrc((messageWord_t *)&copy, (const volatile messageWord_t *)slot, offsetof(av32_if_status_t, crc));
         if (copy.crc == slot->crc) {
             if (copy.epoch != ident->epoch || !isFresh(&copy, now, maxAge)) {
                 return false;
