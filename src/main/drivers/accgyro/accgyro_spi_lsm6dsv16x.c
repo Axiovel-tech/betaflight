@@ -939,11 +939,19 @@ static void lsm6dsv16xAccInit(accDev_t *acc)
     }
 }
 
+// 256 LSB/°C, 0 LSB at 25°C. A read that starts at OUT_TEMP_L gets the temperature and
+// the gyro data in one transfer, so the temperature needs no bus access of its own.
+static int16_t lsm6dsvTemperatureToCelsius(int16_t raw)
+{
+    return ((raw + 128) >> 8) + 25;
+}
+
 #ifdef USE_DMA
 static busStatus_e lsm6dsv16xDmaCallback(uintptr_t arg)
 {
     gyroDev_t *gyro = (gyroDev_t *)arg;
-    const int16_t *sample = (const int16_t *)(const void *)&gyro->dev.rxBuf[2];
+    const int16_t *data = (const int16_t *)(const void *)&gyro->dev.rxBuf[2];
+    const int16_t *sample = &data[1];
 
     // An odd sequence marks publication in progress. Atomic accesses and the
     // sequence check also protect readers from interruption by this callback.
@@ -954,6 +962,8 @@ static busStatus_e lsm6dsv16xDmaCallback(uintptr_t arg)
     }
     __atomic_add_fetch(&gyro->lsm6dsvDmaSequence, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&gyro->lsm6dsvDmaReady, true, __ATOMIC_RELEASE);
+
+    gyro->temperature = lsm6dsvTemperatureToCelsius(data[0]);
 
     return mpuIntCallback(arg);
 }
@@ -1203,9 +1213,9 @@ static bool lsm6dsv16xGyroReadSPI(gyroDev_t *gyro)
 #ifdef USE_DMA
             if (spiUseDMA(&gyro->dev)) {
                 gyro->dev.callbackArg = (uintptr_t)gyro;
-                gyro->dev.txBuf[0] = LSM6DSV_OUTX_L_G | 0x80;
-                // Read three words of gyro data followed by three words of acc data.
-                gyro->segments[0].len = sizeof(uint8_t) + 6 * sizeof(int16_t);
+                gyro->dev.txBuf[0] = LSM6DSV_OUT_TEMP_L | 0x80;
+                // Read the temperature, three words of gyro data and three words of acc data.
+                gyro->segments[0].len = sizeof(uint8_t) + 7 * sizeof(int16_t);
                 gyro->segments[0].callback = lsm6dsv16xDmaCallback;
                 gyro->segments[0].u.buffers.txData = gyro->dev.txBuf;
                 gyro->segments[0].u.buffers.rxData = &gyro->dev.rxBuf[1];
@@ -1227,10 +1237,10 @@ static bool lsm6dsv16xGyroReadSPI(gyroDev_t *gyro)
     case GYRO_EXTI_INT:
     case GYRO_EXTI_NO_INT:
     {
-        gyro->dev.txBuf[0] = LSM6DSV_OUTX_L_G | 0x80;
+        gyro->dev.txBuf[0] = LSM6DSV_OUT_TEMP_L | 0x80;
 
         busSegment_t segments[] = {
-                {.u.buffers = {NULL, NULL}, 7, true, NULL},
+                {.u.buffers = {NULL, NULL}, 9, true, NULL},
                 {.u.link = {NULL, NULL}, 0, true, NULL},
         };
         segments[0].u.buffers.txData = gyro->dev.txBuf;
@@ -1241,9 +1251,10 @@ static bool lsm6dsv16xGyroReadSPI(gyroDev_t *gyro)
         // Wait for completion
         spiWait(&gyro->dev);
 
-        gyro->gyroADCRaw[X] = gyroData[1];
-        gyro->gyroADCRaw[Y] = gyroData[2];
-        gyro->gyroADCRaw[Z] = gyroData[3];
+        gyro->temperature = lsm6dsvTemperatureToCelsius(gyroData[1]);
+        gyro->gyroADCRaw[X] = gyroData[2];
+        gyro->gyroADCRaw[Y] = gyroData[3];
+        gyro->gyroADCRaw[Z] = gyroData[4];
         break;
     }
 

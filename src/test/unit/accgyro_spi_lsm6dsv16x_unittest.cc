@@ -43,7 +43,7 @@ constexpr uint8_t CTRL6 = 0x15;
 constexpr uint8_t CTRL7 = 0x16;
 constexpr uint8_t CTRL8 = 0x17;
 constexpr uint8_t CTRL9 = 0x18;
-constexpr uint8_t OUTX_L_G = 0x22;
+constexpr uint8_t OUT_TEMP_L = 0x20;
 constexpr uint8_t OUTX_L_A = 0x28;
 constexpr uint8_t HAODR_CFG = 0x62;
 
@@ -117,6 +117,7 @@ struct RegisterWrite {
 std::array<uint8_t, 128> registers;
 std::vector<RegisterWrite> writes;
 std::array<int16_t, 6> nextSample;
+int16_t nextTemperature;
 Variant physicalVariant;
 timeMs_t elapsedMs;
 timeUs_t elapsedUs;
@@ -159,6 +160,7 @@ protected:
         physicalVariant = GetParam();
         writes.clear();
         nextSample = {{255, -256, 32767, -32768, 1024, -1024}};
+        nextTemperature = 0;
         elapsedMs = resetReads = mpuInitCalls = mpuCallbackCalls = spiWaitCalls = 0;
         elapsedUs = 0;
         resetBusyReads = 2;
@@ -204,17 +206,20 @@ protected:
         gyro.detectedEXTI = 1001;
         ASSERT_FALSE(gyro.readFn(&gyro));
         ASSERT_EQ(GYRO_EXTI_INT_DMA, gyro.gyroModeSPI);
-        ASSERT_EQ(13, gyro.segments[0].len);
+        ASSERT_EQ(15, gyro.segments[0].len);
+        ASSERT_EQ(OUT_TEMP_L | 0x80, gyro.segments[0].u.buffers.txData[0]);
         ASSERT_NE(nullptr, gyro.segments[0].callback);
         ASSERT_EQ(0, gyro.segments[1].len);
     }
 
     void completeDma()
     {
-        // The command byte is followed by six little-endian sensor words.
+        // The command byte is followed by the temperature and six sensor words,
+        // all little-endian.
         uint8_t *data = gyro.segments[0].u.buffers.rxData;
         data[0] = 0;
-        memcpy(data + 1, nextSample.data(), sizeof(nextSample));
+        memcpy(data + 1, &nextTemperature, sizeof(nextTemperature));
+        memcpy(data + 3, nextSample.data(), sizeof(nextSample));
         ASSERT_EQ(BUS_READY, gyro.segments[0].callback(gyro.dev.callbackArg));
     }
 };
@@ -465,8 +470,8 @@ TEST_P(AccgyroSpiLsm6dsv, DmaReadersKeepCompletedSampleDuringNextTransfer)
     // The next X value is 0x0100; after just its low byte arrives the DMA
     // buffer contains 0x0000. Readers must still return completed 0x00ff.
     uint8_t *data = gyro.segments[0].u.buffers.rxData;
-    data[1] = 0;
-    data[7] = 0x55; // Partially update an accelerometer word as well.
+    data[3] = 0;
+    data[9] = 0x55; // Partially update an accelerometer word as well.
     expectSample(previous);
     EXPECT_EQ(0u, spiWaitCalls);
 
@@ -494,7 +499,7 @@ TEST_P(AccgyroSpiLsm6dsv, DmaCompletedSamplesBelongToTheirOwnDevice)
     ASSERT_EQ(GYRO_EXTI_INT_DMA, otherGyro.gyroModeSPI);
 
     const std::array<int16_t, 6> secondSample = {{-55, 66, -77, 88, -99, 111}};
-    memcpy(otherGyro.segments[0].u.buffers.rxData + 1, secondSample.data(), sizeof(secondSample));
+    memcpy(otherGyro.segments[0].u.buffers.rxData + 3, secondSample.data(), sizeof(secondSample));
     ASSERT_EQ(BUS_READY, otherGyro.segments[0].callback(otherGyro.dev.callbackArg));
     ASSERT_TRUE(otherGyro.readFn(&otherGyro));
     ASSERT_TRUE(otherAcc.readFn(&otherAcc));
@@ -521,6 +526,28 @@ TEST_P(AccgyroSpiLsm6dsv, BlockingReadsWithInterruptsWithoutDmaKeepAxisOffsets)
     ASSERT_EQ(GYRO_EXTI_INT, gyro.gyroModeSPI);
     expectSample(nextSample);
     EXPECT_EQ(2u, spiWaitCalls);
+}
+
+TEST_P(AccgyroSpiLsm6dsv, GyroReadUpdatesTemperature)
+{
+    struct { int16_t raw; int16_t celsius; } const cases[] = {
+        {0, 25}, {127, 25}, {128, 26}, {-129, 24}, {15360, 85}, {-6400, 0}, {-16640, -40},
+    };
+
+    startDma();
+    for (const auto& c : cases) {
+        nextTemperature = c.raw;
+        completeDma();
+        EXPECT_EQ(c.celsius, gyro.temperature);
+        expectSample(nextSample);
+    }
+
+    gyro.gyroModeSPI = GYRO_EXTI_NO_INT;
+    for (const auto& c : cases) {
+        nextTemperature = c.raw;
+        expectSample(nextSample);
+        EXPECT_EQ(c.celsius, gyro.temperature);
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(Variants, AccgyroSpiLsm6dsv,
@@ -608,11 +635,17 @@ void spiWait(const extDevice_t *) { ++spiWaitCalls; }
 void spiSequence(const extDevice_t *, busSegment_t *segments)
 {
     const uint8_t address = segments[0].u.buffers.txData[0] & 0x7f;
-    EXPECT_TRUE(address == OUTX_L_G || address == OUTX_L_A);
-    EXPECT_EQ(7, segments[0].len);
     uint8_t *data = segments[0].u.buffers.rxData;
     data[0] = 0;
-    memcpy(data + 1, nextSample.data() + (address == OUTX_L_A ? 3 : 0), 6);
+    if (address == OUTX_L_A) {
+        EXPECT_EQ(7, segments[0].len);
+        memcpy(data + 1, nextSample.data() + 3, 6);
+    } else {
+        EXPECT_EQ(OUT_TEMP_L, address);
+        EXPECT_EQ(9, segments[0].len);
+        memcpy(data + 1, &nextTemperature, 2);
+        memcpy(data + 3, nextSample.data(), 6);
+    }
 }
 
 busStatus_e mpuIntCallback(uintptr_t arg)

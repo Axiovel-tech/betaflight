@@ -135,7 +135,7 @@ typedef struct gyroDev_s {
 #if defined(USE_ACCGYRO_LSM6DSV16X) || defined(USE_ACCGYRO_LSM6DSV32X) || defined(USE_ACCGYRO_LSM6DSK320X)
     // Completed samples are separate from the buffer being written by SPI DMA.
     uint32_t lsm6dsvDmaSequence;
-    int16_t lsm6dsvDmaSample[2 * XYZ_AXIS_COUNT];
+    int16_t lsm6dsvDmaSample[2 * XYZ_AXIS_COUNT];            // gyro, then accelerometer
     bool lsm6dsvDmaReady;
 #endif
     volatile bool dataReady;
