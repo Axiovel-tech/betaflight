@@ -78,7 +78,9 @@ FAST_DATA_ZERO_INIT dshotTelemetryCycleCounters_t dshotDMAHandlerCycleCounters;
 
 static av32_if_cmd_t command;
 static av32_if_status_t status;
+static uint16_t requested[AV32_IF_MOTORS];
 static uint16_t testValue[AV32_IF_MOTORS];
+static bool testBlocked;
 static uint32_t temperatureUpdatedAtUs;
 static uint32_t temperatureSampleCount;
 static bool outputEnabled;
@@ -103,15 +105,18 @@ static bool dshotIsMotorEnabled(unsigned index)
     return outputEnabled && index < dshotMotorCount;
 }
 
+FAST_CODE static uint16_t scaleValue(float value)
+{
+    return lrintf(constrainf(value, 0, DSHOT_MAX_THROTTLE) * VALUE_SCALE);
+}
+
 FAST_CODE static void dshotWrite(uint8_t index, float value)
 {
     if (index >= dshotMotorCount) {
         return;
     }
-    if (dshotCommandIsProcessing()) {
-        value = dshotCommandGetCurrent(index);
-    }
-    command.value[index] = lrintf(constrainf(value, 0, DSHOT_MAX_THROTTLE) * VALUE_SCALE);
+    requested[index] = scaleValue(value);
+    command.value[index] = dshotCommandIsProcessing() ? scaleValue(dshotCommandGetCurrent(index)) : requested[index];
 }
 
 static void dshotWriteInt(uint8_t index, uint16_t value)
@@ -119,22 +124,39 @@ static void dshotWriteInt(uint8_t index, uint16_t value)
     dshotWrite(index, value);
 }
 
+static bool isMotorControlReady(void)
+{
+    return statusValid
+        && (status.state == AV32_IF_ST_READY || status.state == AV32_IF_ST_ARMED || status.state == AV32_IF_ST_TEST);
+}
+
 // The other side runs the motors of a disarmed craft only as a test, and only while the
-// test counter changes
+// test counter changes. Betaflight repeats a test value until somebody changes it. So
+// after a flight, and each time the other side was not ready, the user must first set
+// all values to zero. The counter must show only changes by the user, not our own zeros.
 FAST_CODE static void updateTestState(void)
 {
     if (ARMING_FLAG(ARMED)) {
+        testBlocked = true;
         return;
     }
+
+    bool isRequested = false;
     for (unsigned i = 0; i < dshotMotorCount; i++) {
-        const uint16_t value = command.value[i] >= DSHOT_MIN_THROTTLE * VALUE_SCALE ? command.value[i] : 0;
-        if (value) {
-            command.flags |= AV32_IF_TEST;
-        }
+        const uint16_t value = requested[i] >= DSHOT_MIN_THROTTLE * VALUE_SCALE ? requested[i] : 0;
+        isRequested = isRequested || value;
         if (value != testValue[i]) {
             testValue[i] = value;
             command.test_count++;
         }
+    }
+
+    const bool isReady = isMotorControlReady();
+    testBlocked = isRequested && (testBlocked || !isReady);
+    if (testBlocked || !isReady) {
+        memset(command.value, 0, sizeof(command.value));
+    } else if (isRequested) {
+        command.flags |= AV32_IF_TEST;
     }
 }
 
@@ -154,17 +176,13 @@ FAST_CODE_NOINLINE static void updateTemperature(void)
     }
     temperatureSampleCount = gyroSampleCount;
 
-    // Without a reading the value must be "unknown" and not 0 degrees
+    // A gyro driver that cannot read the temperature gives 0. That must be "unknown" and
+    // not 0 degrees.
     gyroReadTemperature();
     const int16_t celsius = gyroGetTemperature();
-    command.imu_temp_0c1 = celsius ? celsius * 10 : AV32_IF_NO_TEMP;
+    const bool isKnown = celsius || gyroActiveDev()->temperatureFn;
+    command.imu_temp_0c1 = isKnown ? celsius * 10 : AV32_IF_NO_TEMP;
     command.imu_count++;
-}
-
-static bool isMotorControlReady(void)
-{
-    return statusValid
-        && (status.state == AV32_IF_ST_READY || status.state == AV32_IF_ST_ARMED || status.state == AV32_IF_ST_TEST);
 }
 
 FAST_CODE static void dshotUpdateComplete(void)
@@ -175,18 +193,17 @@ FAST_CODE static void dshotUpdateComplete(void)
         memset(command.value, 0, sizeof(command.value));
     }
 
-    // A motor test must not run either if the other side is absent, does not match or
-    // is not ready
-    if (!ARMING_FLAG(ARMED) && !isMotorControlReady()) {
-        memset(command.value, 0, sizeof(command.value));
-    }
-
     command.flags = (outputEnabled ? AV32_IF_OUTPUT : 0)
         | (ARMING_FLAG(ARMED) ? AV32_IF_ARMED : 0)
         | (featureIsEnabled(FEATURE_3D) ? AV32_IF_3D : 0);
     updateTestState();
     updateTemperature();
-    command.arm_token = status.arm_challenge;
+
+    // An armed craft keeps the old answer. After a failsafe or a restart the other side
+    // has a new challenge, and only a new arming by the pilot may start the motors.
+    if (!ARMING_FLAG(ARMED)) {
+        command.arm_token = status.arm_challenge;
+    }
 
     av32LinkSend(&command, motorLinkTicks());
 }
@@ -195,7 +212,7 @@ FAST_CODE static void dshotUpdateComplete(void)
 // as eeem mmmm mmmm
 FAST_CODE static uint16_t encodePeriod(uint32_t stepTicks)
 {
-    if (!stepTicks) {
+    if (!stepTicks || stepTicks > UINT32_MAX / 6) {
         return TELEMETRY_NO_ROTATION;
     }
     uint32_t period = stepTicks * 6 / TICKS_PER_US;

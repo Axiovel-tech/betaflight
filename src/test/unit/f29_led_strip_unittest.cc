@@ -175,6 +175,7 @@ void f29MemoryBarrierAt(const volatile uint32_t *) {}
 void f29DmaInit(void) {}
 uint32_t f29DmaChannelBase(const dmaChannelDescriptor_t *) { return 0; }
 DMA_Trigger f29SpiTxTrigger(spiDevice_e) { return DMA_TRIGGER_TEST; }
+void f29SpiStart(spiDevice_e) {}
 dmaIdentifier_e dmaGetFreeIdentifier(void) { return 1; }
 bool dmaAllocate(dmaIdentifier_e, resourceOwner_e, uint8_t) { return true; }
 dmaChannelDescriptor_t *dmaGetDescriptorByIdentifier(const dmaIdentifier_e) { return &descriptor; }

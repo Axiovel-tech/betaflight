@@ -249,4 +249,186 @@ TEST_F(F29Motor, GyroTemperatureCountStopsWithTheGyro)
     EXPECT_EQ(first.imu_count + 1, runLoop(0).imu_count);
 }
 
+// The motor side, reduced to the rules for a disarmed craft: "ready" after 100 ms of good frames with all values zero and the right
+// token; a test needs the test flag and a changing test_count; after a stop or a restart
+// all four values must be zero before a new test is accepted.
+class ModelMotorSide {
+public:
+    bool ready = false;
+    bool testRunning = false;
+
+    void restart() { ready = false; testRunning = false; zeroFrames = 0; zerosSeenSinceStop = false; }
+
+    void poll(const av32_if_cmd_t& command, uint32_t challenge)
+    {
+        bool allZero = true;
+        for (unsigned i = 0; i < AV32_IF_MOTORS; i++) {
+            allZero = allZero && command.value[i] == 0;
+        }
+        if (allZero) {
+            zerosSeenSinceStop = true;
+            testRunning = false;
+        }
+        zeroFrames = (allZero && command.arm_token == challenge) ? zeroFrames + 1 : 0;
+        if (zeroFrames >= 800) { // 100 ms at 8 kHz
+            ready = true;
+        }
+        const bool countChanged = command.test_count != lastTestCount;
+        lastTestCount = command.test_count;
+        if (ready && !allZero && (command.flags & AV32_IF_TEST) && zerosSeenSinceStop && countChanged) {
+            testRunning = true;
+            zerosSeenSinceStop = false;
+        }
+    }
+
+    uint16_t state() const { return testRunning ? AV32_IF_ST_TEST : ready ? AV32_IF_ST_READY : AV32_IF_ST_DISARMED; }
+
+private:
+    unsigned zeroFrames = 0;
+    bool zerosSeenSinceStop = false;
+    uint16_t lastTestCount = 0;
+};
+
+// MSP_SET_MOTOR leaves a value in motor_disarmed[] that Betaflight sends in every loop.
+// The motor side restarts while that value is set. Nobody touched the configurator, so the motors must stay off.
+TEST_F(F29Motor, StuckTestValueDoesNotStartATestAfterTheOtherSideRestarts)
+{
+    ModelMotorSide motorSide;
+    const float stuckValue = 1000; // what mixer.c passes while disarmed: motor_disarmed[i]
+
+    // Normal start: zeros until the motor side is ready
+    av32_if_status_t status = makeStatus();
+    status.state = AV32_IF_ST_DISARMED;
+    writer.send(status);
+    for (int i = 0; i < 1000 && !motorSide.ready; i++) {
+        const av32_if_cmd_t command = runLoop(0);
+        motorSide.poll(command, status.arm_challenge);
+        status = makeStatus();
+        status.state = motorSide.state();
+        writer.send(status);
+    }
+    ASSERT_TRUE(motorSide.ready);
+
+    // The user starts a motor test
+    for (int i = 0; i < 10; i++) {
+        const av32_if_cmd_t command = runLoop(stuckValue);
+        motorSide.poll(command, status.arm_challenge);
+        status = makeStatus();
+        status.state = motorSide.state();
+        writer.send(status);
+    }
+    ASSERT_TRUE(motorSide.testRunning);
+
+    // The motor side restarts: new epoch, no status for 20 ms, then "disarmed"
+    motorSide.restart();
+    writer.start(4);
+    for (int i = 0; i < 160; i++) {
+        runLoop(stuckValue);
+    }
+
+    // Two seconds later the value is still set and nobody asked for a new test
+    for (int i = 0; i < 16000; i++) {
+        status = makeStatus();
+        status.state = motorSide.state();
+        writer.send(status);
+        const av32_if_cmd_t command = runLoop(stuckValue);
+        motorSide.poll(command, status.arm_challenge);
+        ASSERT_FALSE(motorSide.testRunning) << "the motors run again " << (i * 125 / 1000) << " ms after the restart";
+    }
+}
+
+// A single status that is too old (CPU1 busy for 2 ms) makes the driver send one frame of
+// zeros. The driver then counts its own zero and the return of the value as two test
+// refreshes, so test_count keeps changing although the user did nothing.
+TEST_F(F29Motor, TestCountOnlyChangesWhenTheRequestChanges)
+{
+    writer.send(makeStatus());
+    const uint16_t before = runLoop(1000).test_count;
+    EXPECT_EQ(before, runLoop(1000).test_count);
+
+    nowUs += 2100;                      // the status is too old for one loop
+    runLoop(1000);
+    writer.send(makeStatus());
+    EXPECT_EQ(before, runLoop(1000).test_count);
+}
+
+// step_ticks * 6 does not fit into 32 bits above 3.58 s per step. A motor that is nearly
+// stopped then reads as a very fast one.
+TEST_F(F29Motor, VerySlowMotorDoesNotReadAsFast)
+{
+    av32_if_status_t status = makeStatus();
+    for (unsigned i = 0; i < 4; i++) {
+        status.motor[i].step_ticks = 715827883; // * 6 = 2^32 + 2
+    }
+    writer.send(status);
+    runLoop(0);
+    EXPECT_EQ(0x0fff, dshotTelemetryState.motorState[0].rawValue);
+}
+
+// After a failsafe the motor side has a new challenge. An armed craft can send zeros
+// (MOTOR_STOP at low throttle, or crash flip with centred sticks). With the right answer the
+// motor side would then arm again without the pilot.
+TEST_F(F29Motor, ArmedCraftDoesNotAnswerANewChallenge)
+{
+    av32_if_status_t status = makeStatus();
+    status.state = AV32_IF_ST_READY;
+    status.arm_challenge = 0x11111111;
+    writer.send(status);
+    runLoop(0);
+
+    armingFlags = ARMED;
+    status = makeStatus();
+    status.state = AV32_IF_ST_ARMED;
+    status.arm_challenge = 0x11111111;
+    writer.send(status);
+    EXPECT_EQ(0x11111111u, runLoop(0).arm_token);
+
+    // The motor side completed a failsafe: disarmed, new challenge
+    status = makeStatus();
+    status.state = AV32_IF_ST_DISARMED;
+    status.arm_challenge = 0x22222222;
+    writer.send(status);
+    const av32_if_cmd_t command = runLoop(0);
+    EXPECT_TRUE(command.flags & AV32_IF_ARMED);
+    EXPECT_NE(0x22222222u, command.arm_token) << "an armed Betaflight answered the new challenge";
+
+    // The pilot disarms: now the answer may change
+    armingFlags = 0;
+    EXPECT_EQ(0x22222222u, runLoop(0).arm_token);
+}
+
+TEST_F(F29Motor, TestValueFromBeforeTheFlightDoesNotStartTheMotorsAfterIt)
+{
+    writer.send(makeStatus());
+    EXPECT_EQ(16000, runLoop(1000).value[0]);
+    armingFlags = ARMED;
+    writer.send(makeStatus());
+    runLoop(500);
+
+    armingFlags = 0;
+    for (int i = 0; i < 5; i++) {
+        writer.send(makeStatus());
+        const av32_if_cmd_t command = runLoop(1000);
+        EXPECT_EQ(0, command.value[0]);
+        EXPECT_FALSE(command.flags & AV32_IF_TEST);
+    }
+
+    // The user sets zero and then a new value
+    writer.send(makeStatus());
+    runLoop(0);
+    writer.send(makeStatus());
+    EXPECT_EQ(16000, runLoop(1000).value[0]);
+}
+
+TEST_F(F29Motor, ZeroDegreesIsATemperatureIfTheGyroCanReadIt)
+{
+    gyroDev.detectedEXTI = 1;
+    EXPECT_EQ(AV32_IF_NO_TEMP, runLoop(0).imu_temp_0c1);
+
+    gyroDev.temperatureFn = [](gyroDev_t *, int16_t *) { return true; };
+    gyroDev.detectedEXTI = 2;
+    nowUs += 100000;
+    EXPECT_EQ(0, runLoop(0).imu_temp_0c1);
+}
+
 } // namespace

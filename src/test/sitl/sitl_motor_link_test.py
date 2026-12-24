@@ -495,7 +495,7 @@ def lost_in_flight(sim):
         sim.run(0.3)
         armed, values, _, token = sim.command()
         check(armed and all(value > MIN_THROTTLE * VALUE_SCALE for value in values), f"{fault} in flight: no commands")
-    check(token == sim.side.challenge and sim.side.state == DISARMED, "an armed flag without a handshake started the motors")
+    check(token != sim.side.challenge and sim.side.state == DISARMED, "an armed craft answered the new challenge")
     sim.arm_switch = False
     sim.throttle = 1000
     sim.side.corrupt = True
