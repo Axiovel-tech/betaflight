@@ -65,6 +65,22 @@ typedef enum {
 #define PWM_TYPE_PROSHOT1000      MOTOR_PROTOCOL_PROSHOT1000
 #define PWM_TYPE_DISABLED         MOTOR_PROTOCOL_DISABLED
 
+#if ENABLE_MOTOR_POWER_STATUS
+typedef enum {
+    MOTOR_POWER_WARNING_HEAT      = 1 << 0,     // the power limit will fall soon
+    MOTOR_POWER_WARNING_LAND      = 1 << 1,     // too hot to continue the flight
+    MOTOR_POWER_WARNING_SENSOR    = 1 << 2,     // a temperature sensor failed
+    MOTOR_POWER_WARNING_GYRO_HOT  = 1 << 3,
+    MOTOR_POWER_WARNING_GYRO_LOST = 1 << 4,     // no new gyro temperature
+} motorPowerWarnings_e;
+
+typedef struct motorPowerStatus_s {
+    uint8_t limitPercent;   // highest collective throttle, 100 = no limit
+    uint8_t heatPercent;    // the limit falls at 100
+    uint8_t warnings;       // see motorPowerWarnings_e
+} motorPowerStatus_t;
+#endif
+
 typedef struct motorVTable_s {
     // Common
     void (*postInit)(void);
@@ -87,6 +103,11 @@ typedef struct motorVTable_s {
 
     // Digital commands
     void (*requestTelemetry)(unsigned index);
+
+#if ENABLE_MOTOR_POWER_STATUS
+    // Optional. Returns false if there is no valid status.
+    bool (*getPowerStatus)(motorPowerStatus_t *powerStatus);
+#endif
 } motorVTable_t;
 
 typedef struct motorDevice_s {

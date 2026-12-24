@@ -982,6 +982,12 @@ extern struct linker_symbol __fontdata_end;
 #define ENABLE_SDIO_EXTERNAL_DMA 0
 #endif
 
+// The motor driver reports a power limit and heat warnings (motorGetPowerStatus()).
+// For motor controllers that share their state with the flight controller.
+#if !defined(ENABLE_MOTOR_POWER_STATUS)
+#define ENABLE_MOTOR_POWER_STATUS 0
+#endif
+
 #if !defined(ENABLE_LED_STRIP_INVERSION)
 #define ENABLE_LED_STRIP_INVERSION 0
 #endif

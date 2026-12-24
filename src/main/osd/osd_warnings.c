@@ -39,6 +39,7 @@
 #include "drivers/osd_symbols.h"
 #include "drivers/time.h"
 #include "drivers/dshot.h"
+#include "drivers/motor.h"
 
 #include "fc/core.h"
 #include "fc/rc.h"
@@ -171,7 +172,54 @@ static bool buildEscWarningMessage(char *warningText, bool isDshot) {
 }
 #endif
 
-void renderOsdWarning(char *warningText, bool *blinking, uint8_t *displayAttr)
+#if ENABLE_MOTOR_POWER_STATUS
+#define MOTOR_POWER_WARNING_PERIOD_US 1000000
+
+// The first warning comes at once. After that it takes turns with the warnings of lower
+// priority, so a long heat warning does not hide a low battery or a weak radio link.
+static bool isMotorPowerWarningTurn(bool isActive, timeUs_t currentTimeUs)
+{
+    static bool wasActive = false;
+    static timeUs_t startTimeUs;
+
+    if (isActive && !wasActive) {
+        startTimeUs = currentTimeUs;
+    }
+    wasActive = isActive;
+
+    return isActive && (cmpTimeUs(currentTimeUs, startTimeUs) / MOTOR_POWER_WARNING_PERIOD_US) % 2 == 0;
+}
+
+static void renderMotorPowerWarning(char *warningText, uint8_t *displayAttr, const motorPowerStatus_t *status)
+{
+    *displayAttr = DISPLAYPORT_SEVERITY_WARNING;
+    if (status->warnings & MOTOR_POWER_WARNING_LAND) {
+        tfp_sprintf(warningText, "HOT LAND NOW");
+        *displayAttr = DISPLAYPORT_SEVERITY_CRITICAL;
+    } else if (status->limitPercent < 100) {
+        tfp_sprintf(warningText, " POWER %d%%", status->limitPercent);
+    } else {
+        tfp_sprintf(warningText, "  HEAT %d%%", status->heatPercent);
+    }
+}
+
+static void renderMotorSensorWarning(char *warningText, uint8_t *displayAttr, const motorPowerStatus_t *status)
+{
+    if (status->warnings & MOTOR_POWER_WARNING_GYRO_HOT) {
+        tfp_sprintf(warningText, "  GYRO HOT");
+    } else if (status->warnings & MOTOR_POWER_WARNING_SENSOR) {
+        tfp_sprintf(warningText, "TEMP SENSOR");
+    } else if (status->warnings & MOTOR_POWER_WARNING_GYRO_LOST) {
+        tfp_sprintf(warningText, "NO GYRO TEMP");
+    } else {
+        return;
+    }
+    *displayAttr = DISPLAYPORT_SEVERITY_WARNING;
+}
+#endif
+
+// Inline, so that a build without the motor warnings does not change
+static inline __attribute__((always_inline)) void renderStandardWarning(char *warningText, bool *blinking, uint8_t *displayAttr)
 {
     const batteryState_e batteryState = getBatteryState();
     const timeUs_t currentTimeUs = micros();
@@ -590,6 +638,30 @@ void renderOsdWarning(char *warningText, bool *blinking, uint8_t *displayAttr)
     }
 #endif // USE_CHIRP
 
+}
+
+void renderOsdWarning(char *warningText, bool *blinking, uint8_t *displayAttr)
+{
+    renderStandardWarning(warningText, blinking, displayAttr);
+
+#if ENABLE_MOTOR_POWER_STATUS
+    motorPowerStatus_t status;
+    if (!osdWarnGetState(OSD_WARNING_ESC_FAIL) || !motorGetPowerStatus(&status)) {
+        return;
+    }
+
+    const bool isLanding = status.warnings & MOTOR_POWER_WARNING_LAND;
+    const bool isPowerWarning = isLanding || status.limitPercent < 100 || (status.warnings & MOTOR_POWER_WARNING_HEAT);
+    const bool isTurn = isMotorPowerWarningTurn(isPowerWarning, micros());
+
+    // In failsafe the pilot cannot reduce the power
+    if (isPowerWarning && !failsafeIsActive() && (isLanding || isTurn || !warningText[0])) {
+        renderMotorPowerWarning(warningText, displayAttr, &status);
+        *blinking = true;
+    } else if (!warningText[0]) {
+        renderMotorSensorWarning(warningText, displayAttr, &status);
+    }
+#endif
 }
 
 #endif // USE_OSD

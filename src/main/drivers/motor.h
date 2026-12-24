@@ -40,6 +40,9 @@ uint16_t motorConvertToExternal(float motorValue);
 void motorDevInit(unsigned motorCount);
 unsigned motorDeviceCount(void);
 const motorVTable_t *motorGetVTable(void);
+#if ENABLE_MOTOR_POWER_STATUS
+bool motorGetPowerStatus(motorPowerStatus_t *powerStatus);
+#endif
 bool checkMotorProtocolEnabled(const motorDevConfig_t *motorConfig, bool *protocolIsDshot);
 
 motorProtocolFamily_e motorGetProtocolFamily(void);

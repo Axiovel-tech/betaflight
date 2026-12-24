@@ -153,6 +153,13 @@ const motorVTable_t *motorGetVTable(void)
     return motorDevice.vTable;
 }
 
+#if ENABLE_MOTOR_POWER_STATUS
+bool motorGetPowerStatus(motorPowerStatus_t *powerStatus)
+{
+    return motorDevice.vTable->getPowerStatus && motorDevice.vTable->getPowerStatus(powerStatus);
+}
+#endif
+
 bool checkMotorProtocolEnabled(const motorDevConfig_t *motorDevConfig, bool *isProtocolDshot)
 {
     bool enabled = false;

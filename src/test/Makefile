@@ -521,6 +521,7 @@ osd_unittest_SRC := \
 		$(USER_DIR)/fc/runtime_config.c
 
 osd_unittest_DEFINES := \
+		ENABLE_MOTOR_POWER_STATUS=1 \
 		USE_OSD= \
 		USE_GPS= \
 		USE_RTC_TIME= \

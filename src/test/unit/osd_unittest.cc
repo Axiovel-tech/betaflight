@@ -53,6 +53,8 @@ extern "C" {
 
     #include "osd/osd.h"
     #include "osd/osd_elements.h"
+    #include "drivers/motor.h"
+
     #include "osd/osd_warnings.h"
 
     #include "pg/gps_rescue.h"
@@ -101,6 +103,8 @@ extern "C" {
 
     timeUs_t simulationTime = 0;
     batteryState_e simulationBatteryState;
+    motorPowerStatus_t simulationMotorPowerStatus;
+    bool simulationMotorPowerStatusValid;
     uint8_t simulationBatteryCellCount;
     uint16_t simulationBatteryVoltage;
     uint8_t simulationBatteryPercentage;
@@ -1255,6 +1259,87 @@ TEST_F(OsdTest, TestElementWarningsBattery)
 }
 
 /*
+ * Tests the warnings of a motor controller that limits its own power.
+ */
+TEST_F(OsdTest, TestElementWarningsMotorPower)
+{
+    // given
+    osdElementConfigMutable()->item_pos[OSD_WARNINGS] = OSD_POS(9, 10) | OSD_PROFILE_1_FLAG;
+    osdConfigMutable()->enabledWarnings = 0;
+    osdWarnSetState(OSD_WARNING_ESC_FAIL, true);
+    osdWarnSetState(OSD_WARNING_BATTERY_CRITICAL, true);
+    osdAnalyzeActiveElements();
+    simulationBatteryState = BATTERY_OK;
+
+    char text[OSD_WARNINGS_MAX_SIZE + 1];
+    bool blinking;
+    uint8_t attr;
+    const auto render = [&](uint8_t limit, uint8_t heat, uint8_t warnings) {
+        simulationMotorPowerStatus = { limit, heat, warnings };
+        renderOsdWarning(text, &blinking, &attr);
+    };
+
+    // no status, no warning
+    simulationMotorPowerStatusValid = false;
+    render(50, 100, MOTOR_POWER_WARNING_LAND);
+    EXPECT_STREQ("", text);
+
+    simulationMotorPowerStatusValid = true;
+    render(100, 60, 0);
+    EXPECT_STREQ("", text);
+
+    // the heat warning comes at once, while the power is still at 100 %
+    render(100, 85, MOTOR_POWER_WARNING_HEAT);
+    EXPECT_STREQ("  HEAT 85%", text);
+    EXPECT_TRUE(blinking);
+    EXPECT_EQ(DISPLAYPORT_SEVERITY_WARNING, attr);
+
+    // it takes turns with other warnings
+    simulationBatteryState = BATTERY_CRITICAL;
+    render(100, 90, MOTOR_POWER_WARNING_HEAT);
+    EXPECT_STREQ("  HEAT 90%", text);
+    simulationTime += 1000000;
+    render(100, 90, MOTOR_POWER_WARNING_HEAT);
+    EXPECT_STREQ(" LAND NOW", text);
+    simulationTime += 1000000;
+    render(100, 95, MOTOR_POWER_WARNING_HEAT);
+    EXPECT_STREQ("  HEAT 95%", text);
+
+    // it is always there if there is no other warning
+    simulationBatteryState = BATTERY_OK;
+    simulationTime += 1000000;
+    render(72, 100, MOTOR_POWER_WARNING_HEAT);
+    EXPECT_STREQ(" POWER 72%", text);
+
+    // the last resort does not take turns
+    simulationBatteryState = BATTERY_CRITICAL;
+    for (int i = 0; i < 4; i++) {
+        render(30, 100, MOTOR_POWER_WARNING_HEAT | MOTOR_POWER_WARNING_LAND);
+        EXPECT_STREQ("HOT LAND NOW", text);
+        EXPECT_EQ(DISPLAYPORT_SEVERITY_CRITICAL, attr);
+        simulationTime += 500000;
+    }
+
+    // a sensor problem has the lowest priority
+    render(100, 10, MOTOR_POWER_WARNING_SENSOR);
+    EXPECT_STREQ(" LAND NOW", text);
+    simulationBatteryState = BATTERY_OK;
+    render(100, 10, MOTOR_POWER_WARNING_SENSOR);
+    EXPECT_STREQ("TEMP SENSOR", text);
+    render(100, 10, MOTOR_POWER_WARNING_GYRO_HOT);
+    EXPECT_STREQ("  GYRO HOT", text);
+    render(100, 10, MOTOR_POWER_WARNING_GYRO_LOST);
+    EXPECT_STREQ("NO GYRO TEMP", text);
+
+    // the pilot can switch the warnings off
+    osdWarnSetState(OSD_WARNING_ESC_FAIL, false);
+    render(30, 100, MOTOR_POWER_WARNING_LAND);
+    EXPECT_STREQ("", text);
+
+    simulationMotorPowerStatusValid = false;
+}
+
+/*
  * Tests the time string formatting function with a series of precision settings and time values.
  */
 TEST_F(OsdTest, TestFormatTimeString)
@@ -1705,6 +1790,11 @@ extern "C" {
 
     float pidItermAccelerator(void) { return 1.0; }
     uint8_t getMotorCount(void){ return 4; }
+    bool motorGetPowerStatus(motorPowerStatus_t *status)
+    {
+        *status = simulationMotorPowerStatus;
+        return simulationMotorPowerStatusValid;
+    }
     bool areMotorsRunning(void){ return true; }
     bool pidOsdAntiGravityActive(void) { return false; }
     bool failsafeIsActive(void) { return false; }
