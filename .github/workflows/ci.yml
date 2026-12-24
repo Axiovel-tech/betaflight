@@ -90,6 +90,11 @@ jobs:
       - name: Run CH32 regression tests
         run: make -C src/test test-ch32
 
+      - name: Run SITL lockstep determinism test
+        run: |
+          make EXTRA_FLAGS=-Werror TARGET=SITL
+          python3 src/test/sitl/sitl_lockstep_test.py --binary obj/main/betaflight_SITL.elf
+
   result:
     name: Complete
     needs: [sdk-pipeline, test]
