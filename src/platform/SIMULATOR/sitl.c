@@ -72,6 +72,7 @@
 #include "fc/rc.h"
 #include "fc/rc_controls.h"
 #include "fc/runtime_config.h"
+#include "fc/tasks.h"
 #include "sensors/sensors.h"
 #include "pg/flight_plan.h"
 
@@ -110,6 +111,18 @@ static bool workerRunning = true;
 static udpLink_t stateLink, pwmLink, pwmRawLink, rcLink;
 static pthread_mutex_t updateLock;
 static pthread_mutex_t mainLoopLock;
+
+// Lockstep mode (--lockstep). One virtual clock drives the firmware and the
+// timestamps of the state packets limit it. All the work is on the main thread:
+// there are no worker threads and the wall clock has no effect.
+#define LOCKSTEP_PASS_US        5       // virtual duration of one scheduler pass
+#define LOCKSTEP_SETTLE_US      10000   // boot time after the first gyro loop, without simulator input
+#define LOCKSTEP_STALL_MS       2000    // wall time without a state packet before a message
+
+static bool lockstepEnabled = false;
+static uint64_t lockstepTimeUs = 0;     // the virtual clock
+static uint64_t lockstepStateUs = 0;    // virtual time of the packet in fdmPkt
+static bool lockstepStatePending = false;
 static char simulator_ip[32] = "127.0.0.1";
 
 static const char *configFilePath = NULL;
@@ -175,7 +188,7 @@ static void gpxTrackWrite(double lat, double lon, double altM)
         return;
     }
     char iso[32];
-    const time_t now = time(NULL);
+    const time_t now = lockstepEnabled ? (time_t)(millis64() / 1000) : time(NULL);
     struct tm tm_utc;
     gmtime_r(&now, &tm_utc);
     strftime(iso, sizeof(iso), "%Y-%m-%dT%H:%M:%SZ", &tm_utc);
@@ -209,6 +222,9 @@ static void gpxTrackClose(void)
 
 int targetParseArgs(int argc, char * argv[])
 {
+    const char *lockstepEnv = getenv("SITL_LOCKSTEP");
+    lockstepEnabled = lockstepEnv && strcmp(lockstepEnv, "1") == 0;
+
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             printf("Betaflight SITL\n");
@@ -219,6 +235,7 @@ int targetParseArgs(int argc, char * argv[])
             printf("  --config <file>    Load CLI config file, save to EEPROM, and exit\n");
 #endif
             printf("  --gpx              Write GPS track to sitl_track.gpx\n");
+            printf("  --lockstep         Run on the clock of the simulator (or set SITL_LOCKSTEP=1)\n");
             printf("  --help, -h         Show this help message\n");
             exit(0);
 #ifdef CONFIG_IN_FILE
@@ -230,6 +247,8 @@ int targetParseArgs(int argc, char * argv[])
             simulator_ip[sizeof(simulator_ip) - 1] = '\0';
         } else if (strcmp(argv[i], "--gpx") == 0) {
             gpxEnabled = true;
+        } else if (strcmp(argv[i], "--lockstep") == 0) {
+            lockstepEnabled = true;
         } else {
             fprintf(stderr, "[SITL] Unknown argument: %s (use --help for usage)\n", argv[i]);
             exit(1);
@@ -260,9 +279,15 @@ const char *targetGetConfigFile(void)
 }
 #endif
 
+uint16_t sitlGyroSampleRateHz(void)
+{
+    return lockstepEnabled ? 8000 : 1000;
+}
+
 int lockMainPID(void)
 {
-    return pthread_mutex_trylock(&mainLoopLock);
+    // In lockstep the clock paces the PID loop, not the state packets
+    return lockstepEnabled ? 0 : pthread_mutex_trylock(&mainLoopLock);
 }
 
 #define RAD2DEG (180.0 / M_PI)
@@ -279,8 +304,8 @@ static void updateState(const fdm_packet* pkt)
     static double last_timestamp = 0; // in seconds
     static uint64_t last_realtime = 0; // in uS
 
-    const uint64_t realtime_now = micros64_real();
-    if (!last_realtime || realtime_now > last_realtime + 500*1e3) { // 500ms timeout
+    const uint64_t realtime_now = lockstepEnabled ? micros64() : micros64_real();
+    if (!lockstepEnabled && (!last_realtime || realtime_now > last_realtime + 500*1e3)) { // 500ms timeout
         last_timestamp = pkt->timestamp;
         last_realtime = realtime_now;
         simRate = 1.0;
@@ -503,6 +528,103 @@ static void updateState(const fdm_packet* pkt)
 #endif
 }
 
+static void sendServoPackets(void)
+{
+    udpSend(&pwmLink, &pwmPkt, sizeof(servo_packet));
+    udpSend(&pwmRawLink, &pwmRawPkt, sizeof(servo_packet_raw));
+}
+
+// Answer the last state packet, then wait for the next one
+static void lockstepReceiveState(void)
+{
+    static int64_t offsetUs = 0; // virtual time minus simulator time
+
+    int waitedMs = 0;
+    do {
+        // Each state packet gets one answer, also a repeated or an old packet
+        if (fdm_received) {
+            sendServoPackets();
+        }
+
+        while (udpRecv(&stateLink, &fdmPkt, sizeof(fdm_packet), 10) != sizeof(fdm_packet)) {
+            dyad_update();
+            waitedMs += 10;
+            if (waitedMs == LOCKSTEP_STALL_MS) {
+                printf("[SITL] lockstep: no state packet, the clock is stopped at t=%dms\n", (int)millis());
+                fflush(stdout);
+            }
+        }
+
+        const int64_t simTimeUs = llrint(fdmPkt.timestamp * 1e6);
+        if (!fdm_received) {
+            // Put the first packet on a gyro loop. When the packet interval is a
+            // multiple of the gyro period, each packet is then on a gyro loop and
+            // the answer contains the motor output for that packet.
+            const task_t *gyroTask = getTask(TASK_GYRO);
+            const timeDelta_t periodUs = gyroTask->attribute->desiredPeriodUs;
+            const timeDelta_t elapsedUs = cmpTimeUs(micros(), gyroTask->lastExecutedAtUs) % periodUs;
+            offsetUs = lockstepTimeUs + periodUs - elapsedUs - simTimeUs;
+            printf("[SITL] lockstep: simulator time %.6fs is t=%.6fs\n",
+                fdmPkt.timestamp, (simTimeUs + offsetUs) * 1e-6);
+            fdm_received = true;
+        }
+        lockstepStateUs = simTimeUs + offsetUs;
+    } while ((int64_t)(lockstepStateUs - lockstepTimeUs) <= 0);
+
+    lockstepStatePending = true;
+
+    // Serial data and RC packets that were sent before the state packet are here now
+    dyad_update();
+}
+
+static void lockstepReceiveRc(void)
+{
+    static bool rcPending = false;
+
+    // An RC packet with a later timestamp waits for its state packet
+    while (rcPending || udpRecv(&rcLink, &rcPkt, sizeof(rc_packet), 0) == sizeof(rc_packet)) {
+        rcPending = rcPkt.timestamp > fdmPkt.timestamp;
+        if (rcPending) {
+            break;
+        }
+        rxUpdateUdpChannels(rcPkt.channels, SIMULATOR_MAX_RC_CHANNELS);
+    }
+}
+
+// The boot has no simulator input. It is complete when the scheduler has found
+// its phase relative to the gyro loop.
+static bool lockstepBootComplete(void)
+{
+    static uint64_t firstGyroUs = 0;
+
+    if (!firstGyroUs && getTask(TASK_GYRO)->lastExecutedAtUs) {
+        firstGyroUs = lockstepTimeUs;
+    }
+    return firstGyroUs && lockstepTimeUs - firstGyroUs >= LOCKSTEP_SETTLE_US;
+}
+
+// Move the virtual clock. The clock does not go past the last state packet: it
+// stops there until the next packet arrives. A packet takes effect when the clock
+// is at its timestamp, as an interrupt does.
+static void lockstepAdvance(uint32_t us)
+{
+    const uint64_t endUs = lockstepTimeUs + us;
+
+    while (lockstepBootComplete() && lockstepTimeUs < endUs) {
+        if (!lockstepStatePending) {
+            lockstepReceiveState();
+        }
+        if (lockstepStateUs > endUs) {
+            break;
+        }
+        lockstepTimeUs = lockstepStateUs;
+        lockstepStatePending = false;
+        lockstepReceiveRc();
+        updateState(&fdmPkt);
+    }
+    lockstepTimeUs = endUs;
+}
+
 static void* udpThread(void* data)
 {
     UNUSED(data);
@@ -586,10 +708,15 @@ void systemInit(void)
         exit(1);
     }
 
-    ret = pthread_create(&tcpWorker, NULL, tcpThread, NULL);
-    if (ret != 0) {
-        printf("Create tcpWorker error!\n");
-        exit(1);
+    if (lockstepEnabled) {
+        dyad_init();
+        dyad_setUpdateTimeout(0);
+    } else {
+        ret = pthread_create(&tcpWorker, NULL, tcpThread, NULL);
+        if (ret != 0) {
+            printf("Create tcpWorker error!\n");
+            exit(1);
+        }
     }
 
     ret = udpInit(&pwmLink, simulator_ip, PORT_PWM, false);
@@ -604,6 +731,11 @@ void systemInit(void)
     ret = udpInit(&rcLink, NULL, PORT_RC, true);
     printf("[SITL] start UDP server for RC input @%d...%d\n", PORT_RC, ret);
 
+    if (lockstepEnabled) {
+        printf("[SITL] lockstep: the simulator drives the clock\n");
+        return;
+    }
+
     ret = pthread_create(&udpWorker, NULL, udpThread, NULL);
     if (ret != 0) {
         printf("Create udpWorker error!\n");
@@ -617,12 +749,19 @@ void systemInit(void)
     }
 }
 
+static void stopWorkers(void)
+{
+    workerRunning = false;
+    if (!lockstepEnabled) {
+        pthread_join(tcpWorker, NULL);
+        pthread_join(udpWorker, NULL);
+    }
+}
+
 void systemReset(void)
 {
     printf("[system]Reset!\n");
-    workerRunning = false;
-    pthread_join(tcpWorker, NULL);
-    pthread_join(udpWorker, NULL);
+    stopWorkers();
     exit(0);
 }
 void systemResetToBootloader(bootloaderRequestType_e requestType)
@@ -630,9 +769,7 @@ void systemResetToBootloader(bootloaderRequestType_e requestType)
     UNUSED(requestType);
 
     printf("[system]ResetToBootloader!\n");
-    workerRunning = false;
-    pthread_join(tcpWorker, NULL);
-    pthread_join(udpWorker, NULL);
+    stopWorkers();
     exit(0);
 }
 
@@ -678,6 +815,10 @@ uint64_t millis64_real(void)
 
 uint64_t micros64(void)
 {
+    if (lockstepEnabled) {
+        return lockstepTimeUs;
+    }
+
     static uint64_t last = 0;
     static uint64_t out = 0;
     uint64_t now = nanos64_real();
@@ -690,6 +831,10 @@ uint64_t micros64(void)
 
 uint64_t millis64(void)
 {
+    if (lockstepEnabled) {
+        return lockstepTimeUs / 1000;
+    }
+
     static uint64_t last = 0;
     static uint64_t out = 0;
     uint64_t now = nanos64_real();
@@ -732,6 +877,10 @@ uint32_t clockMicrosToCycles(uint32_t micros)
 
 uint32_t getCycleCounter(void)
 {
+    if (lockstepEnabled) {
+        // The scheduler polls this counter for the start of the gyro loop
+        lockstepAdvance(1);
+    }
     return (uint32_t) (micros64() & 0xFFFFFFFF);
 }
 
@@ -745,16 +894,29 @@ static void microsleep(uint32_t usec)
 
 void delayMicroseconds(uint32_t us)
 {
+    if (lockstepEnabled) {
+        lockstepAdvance(us);
+        return;
+    }
     microsleep(us / simRate);
 }
 
 void delayMicroseconds_real(uint32_t us)
 {
+    if (lockstepEnabled) {
+        lockstepAdvance(LOCKSTEP_PASS_US);
+        return;
+    }
     microsleep(us);
 }
 
 void delay(uint32_t ms)
 {
+    if (lockstepEnabled) {
+        lockstepAdvance(ms * 1000);
+        return;
+    }
+
     uint64_t start = millis64();
 
     while ((millis64() - start) < ms) {
@@ -835,9 +997,9 @@ static void pwmCompleteMotorUpdate(void)
     }
 
     // get one "fdm_packet" can only send one "servo_packet"!!
-    if (pthread_mutex_trylock(&updateLock) != 0) return;
-    udpSend(&pwmLink, &pwmPkt, sizeof(servo_packet));
-    udpSend(&pwmRawLink, &pwmRawPkt, sizeof(servo_packet_raw));
+    // In lockstep the answer goes out when the clock stops at the packet.
+    if (lockstepEnabled || pthread_mutex_trylock(&updateLock) != 0) return;
+    sendServoPackets();
 }
 
 void servoWrite(uint8_t index, float value)

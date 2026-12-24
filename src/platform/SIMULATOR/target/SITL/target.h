@@ -90,6 +90,8 @@
 
 #define USE_GYRO
 #define USE_VIRTUAL_GYRO
+// 1 kHz, or the 8 kHz of a real sensor in lockstep mode
+#define VIRTUAL_GYRO_SAMPLE_RATE_HZ (sitlGyroSampleRateHz())
 
 #define USE_MAG
 #define USE_VIRTUAL_MAG
@@ -264,6 +266,7 @@ uint64_t micros64(void);
 uint64_t millis64(void);
 
 int lockMainPID(void);
+uint16_t sitlGyroSampleRateHz(void);
 
 int targetParseArgs(int argc, char * argv[]);
 #ifdef CONFIG_IN_FILE
