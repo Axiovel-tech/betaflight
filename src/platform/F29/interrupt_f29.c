@@ -1,0 +1,67 @@
+/*
+ * This file is part of Betaflight.
+ *
+ * Betaflight is free software. You can redistribute this software
+ * and/or modify this software under the terms of the GNU General
+ * Public License as published by the Free Software Foundation,
+ * either version 3 of the License, or (at your option) any later
+ * version.
+ *
+ * Betaflight is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+ *
+ * See the GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public
+ * License along with this software.
+ *
+ * If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#include "platform.h"
+
+#include "interrupt.h"
+#include "inc/hw_sysctl.h"
+
+#define F29_INTERRUPT_COUNT 256
+
+// Resets CPU3 only: a write with wrong check bits makes the watchdog of this CPU
+// reset at once (TRM SPRUJ79C, WDCR register and section 2.3.6).
+__attribute__((noreturn)) void f29ResetCpu(void)
+{
+    for (;;) {
+        HWREGH(WD_BASE + SYSCTL_O_WDCR) = 0;
+    }
+}
+
+// CPU1 sets the NMI vector of CPU3 to the address of this section. After an NMI
+// the state of the CPU is not known, so the only safe step is a reset. The motor
+// commands stop at the same time and the other CPU then stops the motors.
+__attribute__((interrupt("RTINT"), section("nmivector"), used)) void nmi_vector(void)
+{
+    f29ResetCpu();
+}
+
+__attribute__((interrupt("INT"))) static void unexpectedInterrupt(void)
+{
+    f29ResetCpu();
+}
+
+void f29InterruptInit(void)
+{
+    Interrupt_initModule();
+    for (uint32_t i = 0; i < F29_INTERRUPT_COUNT; i++) {
+        Interrupt_register(i, unexpectedInterrupt);
+    }
+    Interrupt_enableGlobal();
+}
+
+void f29InterruptAttach(uint32_t intNum, f29InterruptHandler_t *handler, uint8_t priority)
+{
+    Interrupt_disable(intNum);
+    Interrupt_register(intNum, handler);
+    Interrupt_setPriority(intNum, priority);
+    Interrupt_clearFlag(intNum);
+    Interrupt_enable(intNum);
+}
