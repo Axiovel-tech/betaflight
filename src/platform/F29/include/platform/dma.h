@@ -21,7 +21,10 @@
 
 #pragma once
 
+#include "drivers/bus_spi.h"
 #include "drivers/dma.h"
+
+#include "rtdma.h"
 
 // Each of the two RTDMA controllers has 10 channels (TRM SPRUJ79C, RTDMA
 // chapter). CPU1 assigns a controller to an owner; this port uses one of them.
@@ -37,3 +40,4 @@
 dmaIdentifier_e dmaGetFreeIdentifier(void);
 void f29DmaInit(void);
 uint32_t f29DmaChannelBase(const dmaChannelDescriptor_t *descriptor);
+DMA_Trigger f29SpiTxTrigger(spiDevice_e device);

@@ -66,6 +66,7 @@ LD_FLAGS = $(ARCH_FLAGS) \
 MCU_COMMON_SRC = \
             drivers/adc.c \
             drivers/bus_spi_config.c \
+            drivers/light_ws2811strip.c \
             drivers/serial_pinconfig.c \
             F29/adc_f29.c \
             F29/atomic_f29.c \
@@ -79,6 +80,7 @@ MCU_COMMON_SRC = \
             F29/interrupt_f29.c \
             F29/io_f29.c \
             F29/libc_compat.c \
+            F29/light_ws2811strip_f29.c \
             F29/persistent.c \
             F29/pwm_motor_f29.c \
             F29/serial_uart_f29.c \

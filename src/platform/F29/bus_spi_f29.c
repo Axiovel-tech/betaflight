@@ -360,19 +360,24 @@ FAST_CODE void spiSequenceStart(const extDevice_t *dev)
 }
 
 #ifdef USE_DMA
+static const struct {
+    DMA_Trigger tx;
+    DMA_Trigger rx;
+} triggers[SPIDEV_COUNT] = {
+    { DMA_TRIGGER_SPIATX, DMA_TRIGGER_SPIARX },
+    { DMA_TRIGGER_SPIBTX, DMA_TRIGGER_SPIBRX },
+    { DMA_TRIGGER_SPICTX, DMA_TRIGGER_SPICRX },
+    { DMA_TRIGGER_SPIDTX, DMA_TRIGGER_SPIDRX },
+    { DMA_TRIGGER_SPIETX, DMA_TRIGGER_SPIERX },
+};
+
+DMA_Trigger f29SpiTxTrigger(spiDevice_e device)
+{
+    return triggers[device].tx;
+}
+
 void spiInitBusDMA(void)
 {
-    static const struct {
-        DMA_Trigger tx;
-        DMA_Trigger rx;
-    } triggers[SPIDEV_COUNT] = {
-        { DMA_TRIGGER_SPIATX, DMA_TRIGGER_SPIARX },
-        { DMA_TRIGGER_SPIBTX, DMA_TRIGGER_SPIBRX },
-        { DMA_TRIGGER_SPICTX, DMA_TRIGGER_SPICRX },
-        { DMA_TRIGGER_SPIDTX, DMA_TRIGGER_SPIDRX },
-        { DMA_TRIGGER_SPIETX, DMA_TRIGGER_SPIERX },
-    };
-
     f29DmaInit();
 
     for (unsigned device = 0; device < SPIDEV_COUNT; device++) {

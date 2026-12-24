@@ -1181,6 +1181,19 @@ um32_adc_unittest_INCLUDE_DIRS := \
         $(TEST_DIR)/um32_adc \
         ../platform/common/stm32
 
+f29_led_strip_unittest_SRC := \
+            $(TEST_DIR)/f29_led_strip_test.c
+
+f29_led_strip_unittest_INCLUDE_DIRS := \
+            $(TEST_DIR)/f29 \
+            ../platform/F29 \
+            ../platform/F29/include
+
+f29_led_strip_unittest_DEFINES := \
+            USE_SPI= \
+            SPIDEV_COUNT=5 \
+            MAX_SPI_PIN_SEL=1
+
 f29_link_unittest_SRC := \
             $(TEST_DIR)/f29_link_test.c
 

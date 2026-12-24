@@ -78,9 +78,6 @@
 #endif
 
 // Not implemented on this platform, see src/platform/F29/README.md
-#undef USE_LED_STRIP
-#undef USE_LED_STRIP_64
-#undef USE_LED_STRIP_STATUS_MODE
 #undef USE_CAMERA_CONTROL
 #undef USE_DMA_SPEC
 #undef USE_DSHOT_BITBANG
