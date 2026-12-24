@@ -21,4 +21,4 @@
 
 // The platform sources are not below src/main, so this file gives them to the test build
 
-#include "../../platform/F29/av32_link.c"
+#include "../../platform/common/motor_link/av32_link.c"

@@ -38,7 +38,8 @@ endif
 
 INCLUDE_DIRS += \
             $(TARGET_PLATFORM_DIR) \
-            $(TARGET_PLATFORM_DIR)/include
+            $(TARGET_PLATFORM_DIR)/include \
+            $(PLATFORM_DIR)/common/motor_link
 
 SYS_INCLUDE_DIRS += $(F29_DRIVERLIB_DIR)
 
@@ -68,14 +69,14 @@ MCU_COMMON_SRC = \
             drivers/bus_spi_config.c \
             drivers/light_ws2811strip.c \
             drivers/serial_pinconfig.c \
+            common/motor_link/av32_link.c \
+            common/motor_link/dshot_motor_link.c \
             F29/adc_f29.c \
             F29/atomic_f29.c \
-            F29/av32_link.c \
             F29/bus_i2c_f29.c \
             F29/bus_spi_f29.c \
             F29/debug_f29.c \
             F29/dma_f29.c \
-            F29/dshot_f29.c \
             F29/exti_f29.c \
             F29/interrupt_f29.c \
             F29/io_f29.c \

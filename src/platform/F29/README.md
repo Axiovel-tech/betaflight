@@ -1,7 +1,8 @@
 # TI F29H85x platform (CPU3)
 
 Betaflight runs on CPU3 of the F29H85x. Another program on CPU1 starts the device, owns the pins and
-drives the motors. This directory has no code of that program. Both sides share only `av32_if.h`.
+drives the motors. This directory has no code of that program. Both sides share only
+`av32_if.h`. The link to it and the motor driver are in `platform/common/motor_link`, because SITL uses them too.
 
 **State: this port builds and links. It has not run on hardware.**
 
@@ -108,7 +109,7 @@ heat, the warnings, the cause and the gyro temperature in the blackbox log. The 
 
 ## Licences
 
-- `av32_if.h`: MIT.
+- `platform/common/motor_link/av32_if.h`: MIT.
 - `start_f29h85x.S`: derived from TI's SDK, BSD-3-Clause; the notice is in the file.
 - driverlib (submodule): BSD-3-Clause.
 - The linker adds TI's C runtime library from the compiler installation. It is not in this repository.

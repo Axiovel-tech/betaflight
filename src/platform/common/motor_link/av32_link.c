@@ -20,7 +20,7 @@
  */
 
 /*
- * Exchange of messages with the motor control program on CPU1, see av32_if.h.
+ * Exchange of messages with a motor control program, see av32_if.h.
  */
 
 #include <stddef.h>
@@ -28,6 +28,8 @@
 #include "platform.h"
 
 #include "av32_link.h"
+
+#include "platform/motor_link.h"
 
 // The messages have 16-bit fields but are copied as words. Without this attribute the
 // compiler may move a field access across the copy.
@@ -85,7 +87,7 @@ void av32LinkInit(av32_if_cmd_box_t *command, const av32_if_status_box_t *status
 
     // No reader may trust the box while it changes
     ident->magic = 0;
-    f29MemoryBarrierAt(&ident->magic);
+    motorLinkBarrierAt(&ident->magic);
 
     epoch = previousEpoch + 1;
     sequence = 0;
@@ -105,9 +107,9 @@ void av32LinkInit(av32_if_cmd_box_t *command, const av32_if_status_box_t *status
     ident->state = AV32_IF_RUNNING;
     ident->reserved[0] = 0;
     ident->reserved[1] = 0;
-    f29MemoryBarrierAt(&ident->reserved[1]);
+    motorLinkBarrierAt(&ident->reserved[1]);
     ident->magic = AV32_IF_MAGIC;
-    f29MemoryBarrierAt(&ident->magic);
+    motorLinkBarrierAt(&ident->magic);
 }
 
 bool av32LinkIsInitialised(void)
@@ -128,9 +130,9 @@ FAST_CODE void av32LinkSend(av32_if_cmd_t *command, uint32_t now)
     slot->crc = copyWithCrc((volatile messageWord_t *)slot, (const messageWord_t *)command, offsetof(av32_if_cmd_t, crc));
 
     // The message must be in memory before the index points to it
-    f29MemoryBarrierAt(&slot->crc);
+    motorLinkBarrierAt(&slot->crc);
     commandBox->current = next;
-    f29MemoryBarrierAt(&commandBox->current);
+    motorLinkBarrierAt(&commandBox->current);
 }
 
 // The time wraps after 21 s at 200 MHz, so an old message would look new again. A

@@ -106,11 +106,14 @@ public:
     static void copyWords(volatile void *to, const volatile void *from, size_t size)
     {
         for (size_t i = 0; i < size / sizeof(uint32_t); i++) {
-            static_cast<volatile uint32_t *>(to)[i] = static_cast<const volatile uint32_t *>(from)[i];
+            static_cast<volatile Word *>(to)[i] = static_cast<const volatile Word *>(from)[i];
         }
     }
 
 private:
+    // The messages have 16-bit fields, so a copy of words needs a type that may alias them
+    typedef uint32_t __attribute__((may_alias)) Word;
+
     av32_if_status_box_t *box;
     uint32_t epoch = 0;
     uint32_t sequence = 0;

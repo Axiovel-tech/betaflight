@@ -20,10 +20,13 @@
  */
 
 /*
- * Motor driver. CPU1 runs the motor control program, so there is no DShot signal:
- * the values that a DShot frame would carry go to CPU1 through shared memory. The
- * telemetry comes back in the same way and is put into the form that
+ * Motor driver. Another program controls the motors, so there is no DShot signal:
+ * the values that a DShot frame would carry go to that program through shared memory.
+ * The telemetry comes back in the same way and is put into the form that
  * drivers/dshot.c expects.
+ *
+ * The platform gives the addresses of the message boxes, the memory barrier and the
+ * clock in platform/motor_link.h. All the rest is the same on each platform.
  */
 
 #include <math.h>
@@ -54,14 +57,9 @@
 
 #include "av32_link.h"
 
-// The board configuration gives the addresses that both CPUs agreed on
-#ifndef F29_LINK_COMMAND_ADDRESS
-#define F29_LINK_COMMAND_ADDRESS    0
-#endif
-#ifndef F29_LINK_STATUS_ADDRESS
-#define F29_LINK_STATUS_ADDRESS     0
-#endif
+#include "platform/motor_link.h"
 
+#define TICKS_PER_US                200         // interface unit of time
 #define VALUE_SCALE                 16          // interface unit: 1/16 DShot step
 #define STATUS_MAX_AGE_US           2000
 #define TEMPERATURE_INTERVAL_US     100000
@@ -95,7 +93,7 @@ static void dshotDisable(void)
     outputEnabled = false;
     memset(command.value, 0, sizeof(command.value));
     command.flags = 0;
-    av32LinkSend(&command, getCycleCounter());
+    av32LinkSend(&command, motorLinkTicks());
 }
 
 static bool dshotIsMotorEnabled(unsigned index)
@@ -119,7 +117,7 @@ static void dshotWriteInt(uint8_t index, uint16_t value)
     dshotWrite(index, value);
 }
 
-// CPU1 runs the motors of a disarmed craft only as a test, and only while the
+// The other side runs the motors of a disarmed craft only as a test, and only while the
 // test counter changes
 FAST_CODE static void updateTestState(void)
 {
@@ -169,8 +167,8 @@ static bool isMotorControlReady(void)
 
 FAST_CODE static void dshotUpdateComplete(void)
 {
-    // Between two repeats of a DShot command a real ESC gets no frame. CPU1 needs a
-    // new message in each loop, so send "stop".
+    // Between two repeats of a DShot command a real ESC gets no frame. The other
+    // side needs a new message in each loop, so send "stop".
     if (!dshotCommandQueueEmpty() && !dshotCommandOutputIsEnabled(dshotMotorCount)) {
         memset(command.value, 0, sizeof(command.value));
     }
@@ -188,7 +186,7 @@ FAST_CODE static void dshotUpdateComplete(void)
     updateTemperature();
     command.arm_token = status.arm_challenge;
 
-    av32LinkSend(&command, getCycleCounter());
+    av32LinkSend(&command, motorLinkTicks());
 }
 
 // Betaflight's decoder wants the period of one electrical rotation in microseconds
@@ -198,7 +196,7 @@ FAST_CODE static uint16_t encodePeriod(uint32_t stepTicks)
     if (!stepTicks) {
         return TELEMETRY_NO_ROTATION;
     }
-    uint32_t period = clockCyclesToMicros(stepTicks * 6);
+    uint32_t period = stepTicks * 6 / TICKS_PER_US;
     unsigned exponent = 0;
     while (period >= (1U << TELEMETRY_PERIOD_BITS)) {
         period >>= 1;
@@ -261,7 +259,7 @@ FAST_CODE static void logPowerStatus(void)
 
 FAST_CODE static bool dshotDecodeTelemetry(void)
 {
-    statusValid = av32LinkReceive(&status, getCycleCounter(), clockMicrosToCycles(STATUS_MAX_AGE_US));
+    statusValid = av32LinkReceive(&status, motorLinkTicks(), STATUS_MAX_AGE_US * TICKS_PER_US);
     logPowerStatus();
 
     // Betaflight does not arm while a motor has no telemetry. So a motor control
@@ -337,11 +335,13 @@ bool dshotPwmDevInit(motorDevice_t *device, const motorDevConfig_t *motorConfig)
 {
     UNUSED(motorConfig);
 
-    if (!F29_LINK_COMMAND_ADDRESS || !F29_LINK_STATUS_ADDRESS || device->count > AV32_IF_MOTORS) {
+    av32_if_cmd_box_t *commandBox = motorLinkCommandBox();
+    const av32_if_status_box_t *statusBox = motorLinkStatusBox();
+    if (!commandBox || !statusBox || device->count > AV32_IF_MOTORS) {
         return false;
     }
 
-    av32LinkInit((av32_if_cmd_box_t *)F29_LINK_COMMAND_ADDRESS, (const av32_if_status_box_t *)F29_LINK_STATUS_ADDRESS, getCycleCounter());
+    av32LinkInit(commandBox, statusBox, motorLinkTicks());
     command.imu_temp_0c1 = AV32_IF_NO_TEMP;
 
     // The telemetry is always there, and arming depends on it

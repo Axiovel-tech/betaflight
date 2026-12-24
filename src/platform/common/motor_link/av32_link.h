@@ -39,5 +39,5 @@ void av32LinkSend(av32_if_cmd_t *command, uint32_t now);
 // sees a message just before it becomes the current one.
 bool av32LinkReceive(av32_if_status_t *status, uint32_t now, uint32_t maxAge);
 
-// Asks the other CPU for an action. The next message carries the request.
+// Asks the other side for an action. The next message carries the request.
 void av32LinkRequest(uint16_t request);
