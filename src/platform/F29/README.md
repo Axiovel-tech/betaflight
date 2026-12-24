@@ -28,6 +28,7 @@ Set these in `config.h`, next to the usual Betaflight definitions:
 | `F29_XINT1_PIN` to `F29_XINT5_PIN` | Pin that CPU1 connects to each external interrupt of CPU3 |
 | `F29_ADC_VBAT`, `F29_ADC_CURRENT`, `F29_ADC_RSSI`, `F29_ADC_EXTERNAL1` | `{ result base, conversion number }` of each input |
 | `F29_DMA_CONTROLLER` | RTDMA controller that CPU1 gives to CPU3: 1 or 2 (default) |
+| `F29_LED_STRIP_SPI_DEVICE` | SPI port whose data output drives the LED strip, for example `SPIDEV_4` for SPID. Also set `LED_STRIP_PIN`, and give this port no clock pin |
 | `F29_SPI_MAX_CLOCK_HZ` | Highest SPI clock, default 25 MHz |
 
 Pins: `PA0` is GPIO0, `PB0` is GPIO32, `PG31` is GPIO223. GPIO224 and above have no Betaflight name.
@@ -55,6 +56,28 @@ built-in. `f29MemoryBarrierAt()` reads the last written word back in an `ATOMIC.
 go to the memory and not to a buffer (TRM 2.11.4.5). TI does not say in words that this completes earlier
 writes, so a test on hardware must confirm it.
 
+## LED strip
+
+An SPI port sends the WS2812 signal by DMA, with one short interrupt at the end of each frame. Each LED bit is
+four SPI bits of 330 ns. This fits the WS2812B and the WS2812C-2020. The first LED can be a status light:
+the board sets `LED_STRIP_DEFAULT_LED0` and the feature `FEATURE_LED_STRIP`.
+
+## Heat and power limit
+
+CPU1 limits the power when the board is hot, and reports this in its status. The OSD shows it if the warning
+`ESC_FAIL` is on, which is the default:
+
+| Text | Meaning |
+|---|---|
+| `HEAT 85%` | `AV32_IF_WARN_HEAT`: the power will fall soon, at 100 % |
+| `POWER 72%` | The present limit of the collective throttle |
+| `HOT LAND NOW` | `AV32_IF_WARN_LAND`: last resort |
+| `GYRO HOT`, `TEMP SENSOR`, `NO GYRO TEMP` | Only if there is no other warning |
+
+`HEAT` and `POWER` start at once and then take turns with other warnings, one second each. The warning comes
+before the power falls only if CPU1 sets the bit early enough. `debug_mode = MOTOR_POWER` puts the limit, the
+heat, the warnings, the cause and the gyro temperature in the blackbox log. The log format does not change.
+
 ## Not implemented
 
 | Function | What happens |
@@ -69,15 +92,16 @@ writes, so a test on hardware must confirm it.
 | UART DMA | UARTs use interrupts |
 | Watchdog | Off. Only `systemReset()` uses it |
 | `AV32_IF_STAND` flag, save and update requests | Never sent |
-| `warnings` in the status | Not shown to the pilot and not logged yet |
 | Settings in the internal flash | Not possible with TI's flash API: its licence is not compatible with the GPL. Settings need an external flash chip |
-| Timers, servos, LED strip, camera control, soft serial, PPM and PWM receivers, SPI receivers, transponder, 4-way interface, HC-SR04, RTC6705 | Compiled out in `target.h` |
+| Timers, servos, camera control, soft serial, PPM and PWM receivers, SPI receivers, transponder, 4-way interface, HC-SR04, RTC6705 | Compiled out in `target.h` |
 | USB | The device has none |
 
 ## Safety behaviour
 
 - An NMI or an unexpected interrupt resets CPU3. The messages stop, and CPU1 then stops the motors.
 - `systemReset()` first asks CPU1. If nothing happens in 100 ms, the watchdog resets CPU3 only.
+- While the craft is disarmed and CPU1 is absent, has another interface version or is not ready, all motor
+  values are 0. A motor test does not run either.
 - Betaflight does not arm until CPU1 reports that it is ready: before that, the motors have no telemetry.
 - The gyro temperature is sent as "unknown" if the gyro driver has no reading.
   Its count stops when the data-ready interrupts of the gyro stop.
