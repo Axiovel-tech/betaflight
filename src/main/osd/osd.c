@@ -801,6 +801,12 @@ static void osdGetBlackboxStatusString(char * buff)
         break;
 #endif
 
+#ifdef USE_BLACKBOX_VIRTUAL
+    case BLACKBOX_DEVICE_VIRTUAL:
+        storageTotal = 1;   // a file on the host has no size limit: always 0% used
+        break;
+#endif
+
     default:
         break;
     }

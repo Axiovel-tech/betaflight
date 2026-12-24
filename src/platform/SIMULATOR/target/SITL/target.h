@@ -38,6 +38,11 @@
 #define ENABLE_GAZEBO_BRIDGE  1
 #endif
 
+// Target SITL_MOTOR_LINK: the motors belong to another process, see its target.h
+#ifndef ENABLE_SITL_MOTOR_LINK
+#define ENABLE_SITL_MOTOR_LINK 0
+#endif
+
 #define ENABLE_SIMULATOR_MULTITHREAD 1
 
 #define SYSTEM_HSE_MHZ 0

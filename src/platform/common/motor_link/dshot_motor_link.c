@@ -52,6 +52,8 @@
 
 #include "fc/runtime_config.h"
 
+#include "pg/motor.h"
+
 #include "sensors/gyro.h"
 #include "sensors/gyro_init.h"
 
@@ -344,8 +346,10 @@ bool dshotPwmDevInit(motorDevice_t *device, const motorDevConfig_t *motorConfig)
     av32LinkInit(commandBox, statusBox, motorLinkTicks());
     command.imu_temp_0c1 = AV32_IF_NO_TEMP;
 
-    // The telemetry is always there, and arming depends on it
+    // The telemetry is always there, and arming depends on it. The setting must agree:
+    // initDshotTelemetry() reads it, and without it the rpm stays 0.
     useDshotTelemetry = true;
+    motorConfigMutable()->dev.useDshotTelemetry = true;
     dshotMotorCount = device->count;
     device->vTable = &dshotVTable;
 

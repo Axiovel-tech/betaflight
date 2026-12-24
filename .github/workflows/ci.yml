@@ -95,6 +95,11 @@ jobs:
           make EXTRA_FLAGS=-Werror TARGET=SITL
           python3 src/test/sitl/sitl_lockstep_test.py --binary obj/main/betaflight_SITL.elf
 
+      - name: Run SITL motor link test
+        run: |
+          make EXTRA_FLAGS=-Werror TARGET=SITL_MOTOR_LINK
+          python3 src/test/sitl/sitl_motor_link_test.py --binary obj/main/betaflight_SITL_MOTOR_LINK.elf
+
   result:
     name: Complete
     needs: [sdk-pipeline, test]

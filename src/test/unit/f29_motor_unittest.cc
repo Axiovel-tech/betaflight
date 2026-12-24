@@ -34,12 +34,14 @@ extern "C" {
 #include "drivers/system.h"
 #include "drivers/time.h"
 #include "fc/runtime_config.h"
+#include "pg/motor.h"
 #include "sensors/gyro.h"
 
 uint32_t testCommandBox[sizeof(av32_if_cmd_box_t) / sizeof(uint32_t)];
 uint32_t testStatusBox[sizeof(av32_if_status_box_t) / sizeof(uint32_t)];
 uint32_t SystemCoreClock = 200000000;
 
+motorConfig_t motorConfig_System;
 uint8_t armingFlags;
 int16_t debug[DEBUG16_VALUE_COUNT];
 uint8_t debugMode;
@@ -93,6 +95,7 @@ protected:
         gyroCelsius = 0;
         nowUs += 10000000;
         device.count = 4;
+        motorConfig_System.dev.useDshotTelemetry = false;
         ASSERT_TRUE(dshotPwmDevInit(&device, &config));
         device.vTable->enable();
         writer.start(3);
@@ -138,6 +141,13 @@ TEST_F(F29Motor, MatchingSideThatIsReadyGetsTheValues)
     EXPECT_EQ(16000, command.value[3]);
     EXPECT_TRUE(command.flags & AV32_IF_TEST);
     EXPECT_FALSE(telemetryCleaned);
+}
+
+TEST_F(F29Motor, TelemetryIsOnWhateverTheSettingSays)
+{
+    // initDshotTelemetry() reads the setting: without it the rpm stays 0
+    EXPECT_TRUE(useDshotTelemetry);
+    EXPECT_TRUE(motorConfig_System.dev.useDshotTelemetry);
 }
 
 TEST_F(F29Motor, AbsentSideKeepsTheMotorsOff)

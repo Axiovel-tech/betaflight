@@ -79,6 +79,19 @@ CPU1 limits the power when the board is hot, and reports this in its status. The
 before the power falls only if CPU1 sets the bit early enough. `debug_mode = MOTOR_POWER` puts the limit, the
 heat, the warnings, the cause and the gyro temperature in the blackbox log. The log format does not change.
 
+## Simulation
+
+Target `SITL_MOTOR_LINK` runs this motor driver on a PC, against a motor control program in another process:
+
+    make TARGET=SITL_MOTOR_LINK
+    betaflight_SITL_MOTOR_LINK.elf --lockstep --motor-link <file>
+
+The file must exist before SITL starts and have 4096 bytes: command box at 0, status box at 1024. The time in the
+messages is the timestamp of the simulator's state packet, in 1/200 us. The motor side works between SITL's
+answer and the next state packet, and must be silent while SITL starts. The motor values in the UDP answers are 0.
+`src/test/sitl/sitl_motor_link_test.py` has a small motor side as an example. Arm at 3.5 s or later: with DShot,
+Betaflight does not arm in the first 3 s, and an arm switch that is on too early blocks arming.
+
 ## Not implemented
 
 | Function | What happens |
@@ -103,6 +116,7 @@ heat, the warnings, the cause and the gyro temperature in the blackbox log. The 
 - `systemReset()` first asks CPU1. If nothing happens in 100 ms, the watchdog resets CPU3 only.
 - While the craft is disarmed and CPU1 is absent, has another interface version or is not ready, all motor
   values are 0. A motor test does not run either.
+- The telemetry is always on. The driver sets `dshot_bidir`, because without it Betaflight shows 0 rpm.
 - Betaflight does not arm until CPU1 reports that it is ready: before that, the motors have no telemetry.
 - The gyro temperature is sent as "unknown" if the gyro driver has no reading.
   Its count stops when the data-ready interrupts of the gyro stop.
