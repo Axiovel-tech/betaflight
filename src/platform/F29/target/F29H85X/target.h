@@ -57,6 +57,9 @@
 #define SYSTEM_HSE_MHZ          25
 #endif
 
+// The motor control program limits the power and reports it
+#define ENABLE_MOTOR_POWER_STATUS 1
+
 #define USE_EXTI
 #define USE_ADC
 
@@ -75,15 +78,15 @@
 #endif
 
 // Not implemented on this platform, see src/platform/F29/README.md
+#undef USE_LED_STRIP
+#undef USE_LED_STRIP_64
+#undef USE_LED_STRIP_STATUS_MODE
 #undef USE_CAMERA_CONTROL
 #undef USE_DMA_SPEC
 #undef USE_DSHOT_BITBANG
 #undef USE_DSHOT_DMAR
 #undef USE_ESCSERIAL
 #undef USE_ESCSERIAL_SIMONK
-#undef USE_LED_STRIP
-#undef USE_LED_STRIP_64
-#undef USE_LED_STRIP_STATUS_MODE
 #undef USE_RANGEFINDER_HCSR04
 #undef USE_RX_PPM
 #undef USE_RX_PWM

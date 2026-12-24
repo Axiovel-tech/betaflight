@@ -1189,6 +1189,15 @@ f29_link_unittest_INCLUDE_DIRS := \
             ../platform/F29 \
             ../platform/F29/include
 
+f29_motor_unittest_SRC := \
+            $(TEST_DIR)/f29_link_test.c \
+            $(TEST_DIR)/f29_motor_test.c
+
+f29_motor_unittest_INCLUDE_DIRS := \
+            $(TEST_DIR)/f29 \
+            ../platform/F29 \
+            ../platform/F29/include
+
 pwl_unittest_SRC := \
 		$(USER_DIR)/common/pwl.c
 

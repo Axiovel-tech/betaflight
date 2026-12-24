@@ -33,6 +33,8 @@
 
 #ifdef USE_DSHOT
 
+#include "build/debug.h"
+
 #include "common/maths.h"
 #include "common/utils.h"
 
@@ -80,6 +82,7 @@ static uint16_t testValue[AV32_IF_MOTORS];
 static uint32_t temperatureUpdatedAtUs;
 static uint32_t temperatureSampleCount;
 static bool outputEnabled;
+static bool statusValid;
 
 static bool dshotEnable(void)
 {
@@ -158,11 +161,23 @@ FAST_CODE_NOINLINE static void updateTemperature(void)
     command.imu_count++;
 }
 
+static bool isMotorControlReady(void)
+{
+    return statusValid
+        && (status.state == AV32_IF_ST_READY || status.state == AV32_IF_ST_ARMED || status.state == AV32_IF_ST_TEST);
+}
+
 FAST_CODE static void dshotUpdateComplete(void)
 {
     // Between two repeats of a DShot command a real ESC gets no frame. CPU1 needs a
     // new message in each loop, so send "stop".
     if (!dshotCommandQueueEmpty() && !dshotCommandOutputIsEnabled(dshotMotorCount)) {
+        memset(command.value, 0, sizeof(command.value));
+    }
+
+    // A motor test must not run either if the other side is absent, does not match or
+    // is not ready
+    if (!ARMING_FLAG(ARMED) && !isMotorControlReady()) {
         memset(command.value, 0, sizeof(command.value));
     }
 
@@ -195,25 +210,63 @@ FAST_CODE static uint16_t encodePeriod(uint32_t stepTicks)
     return (exponent << TELEMETRY_PERIOD_BITS) | MAX(period, 1U);
 }
 
-static bool isMotorControlReady(void)
+static uint8_t getPowerLimitPercent(void)
 {
-    switch (status.state) {
-    case AV32_IF_ST_READY:
-    case AV32_IF_ST_ARMED:
-    case AV32_IF_ST_TEST:
-        return true;
-    default:
+    if (status.limit_cause == 0) {
+        return 100;
+    }
+    return constrain((status.throttle_limit / VALUE_SCALE - DSHOT_MIN_THROTTLE) * 100 / DSHOT_RANGE, 0, 100);
+}
+
+static bool dshotGetPowerStatus(motorPowerStatus_t *powerStatus)
+{
+    static const struct {
+        uint16_t bit;
+        motorPowerWarnings_e warning;
+    } map[] = {
+        { AV32_IF_WARN_HEAT,      MOTOR_POWER_WARNING_HEAT },
+        { AV32_IF_WARN_LAND,      MOTOR_POWER_WARNING_LAND },
+        { AV32_IF_WARN_SENSOR,    MOTOR_POWER_WARNING_SENSOR },
+        { AV32_IF_WARN_GYRO_HOT,  MOTOR_POWER_WARNING_GYRO_HOT },
+        { AV32_IF_WARN_GYRO_LOST, MOTOR_POWER_WARNING_GYRO_LOST },
+    };
+
+    if (!statusValid) {
         return false;
     }
+
+    powerStatus->limitPercent = getPowerLimitPercent();
+    powerStatus->heatPercent = MIN(status.heat_used / 10, 100);
+    powerStatus->warnings = 0;
+    for (unsigned i = 0; i < ARRAYLEN(map); i++) {
+        if (status.warnings & map[i].bit) {
+            powerStatus->warnings |= map[i].warning;
+        }
+    }
+
+    return true;
+}
+
+FAST_CODE static void logPowerStatus(void)
+{
+    if (!statusValid || debugMode != DEBUG_MOTOR_POWER) {
+        return;
+    }
+    DEBUG_SET(DEBUG_MOTOR_POWER, 0, getPowerLimitPercent());    //!< Power Limit [unit:%]
+    DEBUG_SET(DEBUG_MOTOR_POWER, 1, status.heat_used);          //!< Heat Used [unit:0.1%]
+    DEBUG_SET(DEBUG_MOTOR_POWER, 2, status.warnings);           //!< Warnings [flags:Gyro Hot|Gyro Reading Lost|Sensor Failed|Heat|Land Now]
+    DEBUG_SET(DEBUG_MOTOR_POWER, 3, status.limit_cause);        //!< Limit Cause
+    DEBUG_SET(DEBUG_MOTOR_POWER, 4, command.imu_temp_0c1);      //!< Gyro Temperature [unit:0.1degC]
 }
 
 FAST_CODE static bool dshotDecodeTelemetry(void)
 {
-    const bool received = av32LinkReceive(&status, getCycleCounter(), clockMicrosToCycles(STATUS_MAX_AGE_US));
+    statusValid = av32LinkReceive(&status, getCycleCounter(), clockMicrosToCycles(STATUS_MAX_AGE_US));
+    logPowerStatus();
 
     // Betaflight does not arm while a motor has no telemetry. So a motor control
     // program that is absent, does not match or is not ready prevents arming.
-    if (!ARMING_FLAG(ARMED) && !(received && isMotorControlReady())) {
+    if (!ARMING_FLAG(ARMED) && !isMotorControlReady()) {
         dshotCleanTelemetryData();
         return true;
     }
@@ -221,7 +274,7 @@ FAST_CODE static bool dshotDecodeTelemetry(void)
     for (unsigned i = 0; i < dshotMotorCount; i++) {
         dshotTelemetryMotorState_t *motorState = &dshotTelemetryState.motorState[i];
 
-        if (!received) {
+        if (!statusValid) {
             motorState->rawValue = DSHOT_TELEMETRY_INVALID;
             dshotTelemetryState.invalidPacketCount++;
             continue;
@@ -276,6 +329,7 @@ static const motorVTable_t dshotVTable = {
     .isMotorIdle = dshotIsMotorIdle,
     .getMotorIO = dshotGetMotorIO,
     .requestTelemetry = dshotRequestTelemetry,
+    .getPowerStatus = dshotGetPowerStatus,
 };
 
 // Without the addresses of both message boxes Betaflight uses its null motor device
