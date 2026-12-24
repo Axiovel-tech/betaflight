@@ -100,6 +100,7 @@
 #include "pg/max7456.h"
 #include "pg/mco.h"
 #include "pg/motor.h"
+#include "pg/motor_link.h"
 #include "pg/msp.h"
 #include "pg/osd_nav_map.h"
 #include "pg/pg.h"
@@ -1001,6 +1002,11 @@ const clivalue_t valueTable[] = {
     { "blackbox_high_resolution",   VAR_UINT8  | MASTER_VALUE | MODE_LOOKUP, .config.lookup = { TABLE_OFF_ON }, PG_BLACKBOX_CONFIG, offsetof(blackboxConfig_t, high_resolution) },
     { "blackbox_uart",              VAR_INT8   | MASTER_VALUE | MODE_LOOKUP_IDENTIFIER, .config.identifier = { IDENTIFIER_LOOKUP_SERIAL_PORT }, PG_BLACKBOX_CONFIG, offsetof(blackboxConfig_t, blackbox_uart) },
     { "blackbox_baud",              VAR_UINT8  | MASTER_VALUE | MODE_LOOKUP, .config.lookup = { TABLE_BAUD_RATE }, PG_BLACKBOX_CONFIG, offsetof(blackboxConfig_t, blackbox_baud) },
+#endif
+
+#ifdef USE_MOTOR_LINK
+// PG_MOTOR_LINK_CONFIG
+    { "motor_link_reversed",        VAR_UINT8  | HARDWARE_VALUE, .config.minmaxUnsigned = { 0, 15 }, PG_MOTOR_LINK_CONFIG, offsetof(motorLinkConfig_t, reversedMotors) },
 #endif
 
 // PG_MOTOR_CONFIG

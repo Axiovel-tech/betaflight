@@ -85,6 +85,18 @@ CPU1 limits the power when the board is hot, and reports this in its status. The
 before the power falls only if CPU1 sets the bit early enough. `debug_mode = MOTOR_POWER` puts the limit, the
 heat, the warnings, the cause and the gyro temperature in the blackbox log. The log format does not change.
 
+## Motor direction and crash flip
+
+Each command has one direction bit for each motor. Two things set it:
+
+- `motor_link_reversed`, a bit mask with motor 1 in bit 0. The direction page of the Configurator changes it:
+  the DShot commands "spin direction 1 / 2" and "save" act on this setting.
+- Crash flip, which turns all motors the other way. The DShot commands "normal" and "reversed" are not needed
+  for it and have no effect.
+
+The motor side changes the direction of a motor only while its value is 0. The driver therefore sends zeros for
+10 ms at each change.
+
 ## Simulation
 
 Target `SITL_MOTOR_LINK` runs this motor driver on a PC, against a motor control program in another process:
@@ -114,6 +126,8 @@ Betaflight does not arm in the first 3 s, and an arm switch that is on too early
 | `AV32_IF_STAND` flag, save and update requests | Never sent |
 | Settings in the internal flash | Not possible with TI's flash API: its licence is not compatible with the GPL. Settings need an external flash chip |
 | Timers, servos, camera control, soft serial, PPM and PWM receivers, SPI receivers, transponder, 4-way interface, HC-SR04, RTC6705 | Compiled out in `target.h` |
+| 3D mode | The motor side refuses to arm while the feature is on |
+| Beacon tones of the motors | No effect |
 | USB | The device has none |
 
 ## Safety behaviour

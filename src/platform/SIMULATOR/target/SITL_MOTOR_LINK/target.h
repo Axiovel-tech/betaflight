@@ -26,6 +26,7 @@
 
 #define ENABLE_SITL_MOTOR_LINK      1
 #define ENABLE_MOTOR_POWER_STATUS   1
+#define USE_MOTOR_LINK
 
 #include "../SITL/target.h"
 

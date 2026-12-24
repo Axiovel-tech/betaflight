@@ -38,7 +38,7 @@
 #include <stdint.h>
 
 #define AV32_IF_MAGIC   0x32335641u  /* "AV32" in memory */
-#define AV32_IF_VERSION 1u
+#define AV32_IF_VERSION 2u
 #define AV32_IF_MOTORS  4u
 
 /* av32_if_ident_t.state */
@@ -52,6 +52,8 @@
 #define AV32_IF_TEST     0x0004u
 #define AV32_IF_3D       0x0008u
 #define AV32_IF_STAND    0x0010u  /* test stand; read only when arming */
+#define AV32_IF_REVERSE  0x0100u  /* motor 0 turns backwards, motor m: << m.
+                                   * Taken over for each motor while its value is 0. */
 
 #define AV32_IF_NO_TEMP  (-32768) /* imu_temp_0c1: no reading */
 
@@ -74,12 +76,34 @@
 #define AV32_IF_ST_UPDATING   9u
 #define AV32_IF_ST_FAULT      10u
 
+/* av32_if_status_t.faults */
+#define AV32_IF_FAULT_LINK     0x0001u /* no good command for 2 ms or more */
+#define AV32_IF_FAULT_BAD_CMD  0x0002u /* refused a damaged command since the start */
+#define AV32_IF_FAULT_RELEASE  0x0004u /* same version, other release */
+#define AV32_IF_FAULT_SELFTEST 0x0008u /* start-up test failed: no arming */
+#define AV32_IF_FAULT_DRIVERS  0x0010u /* driver fault input outside every band */
+#define AV32_IF_FAULT_OVERRUN  0x0020u /* a prepared step was late */
+#define AV32_IF_FAULT_MOTOR    0x0040u /* at least one motor is off until the next arming */
+
 /* av32_if_status_t.warnings */
 #define AV32_IF_WARN_GYRO_HOT  0x0001u /* above 85 degC; power is not reduced */
 #define AV32_IF_WARN_GYRO_LOST 0x0002u /* no new gyro temperature for 1 s */
 #define AV32_IF_WARN_SENSOR    0x0004u /* a board temperature sensor failed */
 #define AV32_IF_WARN_HEAT      0x0008u /* the ceiling will fall soon */
 #define AV32_IF_WARN_LAND      0x0010u /* last resort active */
+
+/* av32_if_motor_t.state */
+#define AV32_IF_MOTOR_OFF   0u
+#define AV32_IF_MOTOR_WAIT  1u  /* after a trip or a driver fault, before the next try */
+#define AV32_IF_MOTOR_LOOK  2u  /* bridge off: does the rotor turn? */
+#define AV32_IF_MOTOR_START 3u
+#define AV32_IF_MOTOR_RUN   4u
+
+/* av32_if_motor_t.faults */
+#define AV32_IF_MOTOR_TRIP   0x0001u /* overcurrent trip */
+#define AV32_IF_MOTOR_DRIVER 0x0002u /* gate driver fault */
+#define AV32_IF_MOTOR_SHORT  0x0004u /* off: a short */
+#define AV32_IF_MOTOR_STUCK  0x0008u /* off: does not start */
 
 typedef struct {
     uint32_t magic;
@@ -95,13 +119,13 @@ typedef struct {
     uint32_t epoch;
     uint32_t seq;
     uint32_t time;         /* 200 MHz ticks */
-    uint16_t flags;
+    uint16_t flags;        /* AV32_IF_OUTPUT ... AV32_IF_REVERSE */
     uint16_t test_count;   /* changes on every motor-test refresh */
     uint16_t request;
     uint16_t request_id;
     uint32_t argument;
     uint32_t arm_token;    /* echo of arm_challenge */
-    uint16_t value[AV32_IF_MOTORS];  /* DShot value x 16 */
+    uint16_t value[AV32_IF_MOTORS];  /* DShot value x 16; below 48 x 16: off */
     int16_t  imu_temp_0c1; /* gyro, 0.1 degC, or AV32_IF_NO_TEMP */
     uint16_t imu_count;    /* changes with every new gyro reading */
     uint32_t crc;
@@ -113,8 +137,8 @@ typedef struct {
     int16_t  current_10ma;
     int16_t  temp_0c1;
     uint16_t duty;
-    uint16_t state;
-    uint16_t faults;
+    uint16_t state;        /* AV32_IF_MOTOR_ */
+    uint16_t faults;       /* AV32_IF_MOTOR_ bits */
     uint16_t desyncs;
     uint16_t trips;
 } av32_if_motor_t;
@@ -123,8 +147,8 @@ typedef struct {
     uint32_t epoch;
     uint32_t seq;
     uint32_t time;
-    uint16_t state;
-    uint16_t faults;
+    uint16_t state;           /* AV32_IF_ST_ */
+    uint16_t faults;          /* AV32_IF_FAULT_ bits */
     uint32_t arm_challenge;
     uint32_t cmd_seq_seen;
     uint16_t bus_10mv;

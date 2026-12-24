@@ -47,10 +47,11 @@ STATUS_SIZE = STATUS.size + 4
 MOTOR_VALUES_SIZE = 4 * struct.calcsize("<IHhh5H")
 
 MAGIC = 0x32335641
-VERSION = 1
+VERSION = 2
 MOTORS = 4
 TICKS_PER_S = 200_000_000
 FLAG_OUTPUT, FLAG_ARMED = 1, 2
+FLAG_REVERSE_SHIFT = 8      # one bit for each motor
 WAITING, WRONG_VERSION, DISARMED, READY, ARMED, FAULT = 0, 1, 3, 4, 5, 10
 WARN_HEAT, WARN_LAND = 0x08, 0x10
 VALUE_SCALE = 16
@@ -64,12 +65,15 @@ MAX_RPM = 30000
 MSP_STATUS = 101
 MSP_MOTOR_TELEMETRY = 139
 MSP_DISPLAYPORT = 182
+MSP2_SEND_DSHOT_COMMAND = 0x3003
+DSHOT_INLINE = 0
+SPIN_DIRECTION_1, SPIN_DIRECTION_2, SAVE_SETTINGS = 7, 8, 12
 MSP_TCP_PORT = 5761
 OSD_TCP_PORT = 5762
 DSHOT_TELEM = 1 << 20       # ARMING_DISABLED_DSHOT_TELEM
 ARM_SWITCH = 1 << 29        # ARMING_DISABLED_ARM_SWITCH
 
-LINK_CONFIG = CONFIG.format(denom=1, debug_mode="MOTOR_POWER") + "set osd_displayport_device = MSP\nset osd_uart = UART2\n"
+LINK_CONFIG = CONFIG.format(denom=1, debug_mode="MOTOR_POWER") + "set osd_displayport_device = MSP\nset osd_uart = UART2\naux 1 35 1 1700 2100 0 0\n"
 ARM_S = 3.5         # Betaflight waits 3 s for the ESCs before it arms
 
 
@@ -202,6 +206,15 @@ class MspStream:
     def send(self, command):
         self.sock.sendall(b"$M<" + bytes([0, command, command]))
 
+    def send_v2(self, command, payload):
+        body = struct.pack("<BHH", 0, command, len(payload)) + bytes(payload)
+        crc = 0
+        for byte in body:
+            crc ^= byte
+            for _ in range(8):
+                crc = (crc << 1 ^ 0xD5 if crc & 0x80 else crc << 1) & 0xFF
+        self.sock.sendall(b"$X<" + body + bytes([crc]))
+
     def messages(self):
         try:
             while data := self.sock.recv(65536):
@@ -226,7 +239,9 @@ class Simulation:
         self.sitl = None
         self.step = 0
         self.arm_switch = False
+        self.crash_flip_switch = False
         self.throttle = 1000
+        self.roll = 1500
         self.script = None
         self.record = hashlib.sha256()
         self.osd = set()
@@ -264,7 +279,8 @@ class Simulation:
         if self.script:
             return self.script.packets[self.step][1]
         arm = 2000 if self.arm_switch else 1000
-        return struct.pack("<d16H", self.t, 1500, 1500, self.throttle, 1500, arm, *[1000] * 11)
+        crash_flip = 2000 if self.crash_flip_switch else 1000
+        return struct.pack("<d16H", self.t, self.roll, 1500, self.throttle, 1500, arm, crash_flip, *[1000] * 10)
 
     def start_sitl(self):
         with open(os.path.join(self.workdir, "sitl.log"), "a") as log:
@@ -320,6 +336,11 @@ class Simulation:
         current = struct.unpack_from("<I", self.memory, COMMAND_OFFSET + IDENT.size)[0] & 1
         fields = COMMAND.unpack_from(self.memory, COMMAND_OFFSET + SLOTS_OFFSET + current * COMMAND.size)
         return bool(fields[3] & FLAG_ARMED), fields[9:13], fields[0], fields[8]
+
+    def reversed_motors(self):
+        current = struct.unpack_from("<I", self.memory, COMMAND_OFFSET + IDENT.size)[0] & 1
+        flags = COMMAND.unpack_from(self.memory, COMMAND_OFFSET + SLOTS_OFFSET + current * COMMAND.size)[3]
+        return flags >> FLAG_REVERSE_SHIFT & 0xF
 
     def is_armed(self):
         return self.command()[0]
@@ -525,7 +546,46 @@ def sitl_restarted(sim):
     sim.expect_arming("SITL restarted")
 
 
-SCENARIOS = (good, osd_warnings, absent, wrong_version, not_ready, stopped, restarted, corrupt, lost_in_flight, sitl_restarted)
+def direction(sim):
+    """The Configurator sets and saves the direction of motors 2 and 4. Crash flip turns all motors the other way."""
+    sim.side.start(1)
+    sim.start_sitl()
+    sim.run_to(ARM_S)
+    check(sim.reversed_motors() == 0, "a motor is reversed by default")
+    for motor in (1, 3):
+        for command in (SPIN_DIRECTION_2, SAVE_SETTINGS):
+            sim.msp.send_v2(MSP2_SEND_DSHOT_COMMAND, [DSHOT_INLINE, motor, 1, command])
+            for _ in range(GYRO_RATE_HZ // 2):
+                sim.advance()
+                check(not any(sim.command()[1]), "a DShot command arrives as a throttle")
+    check(sim.reversed_motors() == 0b1010, f"motors {sim.reversed_motors():04b} are reversed")
+
+    sim.stop_sitl()
+    sim.run(0.3)
+    start = sim.t
+    sim.start_sitl()
+    sim.run_to(start + ARM_S)
+    check(sim.reversed_motors() == 0b1010, "the direction is not saved")
+
+    sim.crash_flip_switch = True
+    sim.expect_arming("crash flip")
+    check(sim.reversed_motors() == 0b0101, "crash flip does not reverse the motors")
+    check(not any(sim.command()[1]), "crash flip runs motors with centred sticks")
+    sim.roll = 2000
+    sim.run(0.3)
+    check(sum(value > 0 for value in sim.command()[1]) == 2, f"crash flip runs motors {sim.command()[1]}")
+
+    sim.roll = 1500
+    sim.arm_switch = False
+    sim.run(0.1)
+    check(sim.reversed_motors() == 0b1010, "the motors stay reversed after crash flip")
+    sim.crash_flip_switch = False
+    sim.expect_arming("after crash flip")
+    check(all(sim.command()[1]) and sim.reversed_motors() == 0b1010, "wrong direction in normal flight")
+
+
+SCENARIOS = (good, osd_warnings, absent, wrong_version, not_ready, stopped, restarted, corrupt, lost_in_flight,
+             sitl_restarted, direction)
 
 
 def play(binary, scenario):

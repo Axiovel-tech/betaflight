@@ -59,6 +59,7 @@
 
 // The motor control program limits the power and reports it
 #define ENABLE_MOTOR_POWER_STATUS 1
+#define USE_MOTOR_LINK
 
 // The telemetry comes with every message of that program
 #ifndef DEFAULT_DSHOT_TELEMETRY

@@ -28,6 +28,7 @@ PG_SRC = \
             pg/max7456.c \
             pg/mco.c \
             pg/motor.c \
+            pg/motor_link.c \
             pg/msp.c \
             pg/osd_nav_map.c \
             pg/pg.c \

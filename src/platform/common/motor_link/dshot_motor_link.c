@@ -50,9 +50,14 @@
 #include "drivers/system.h"
 #include "drivers/time.h"
 
+#include "config/config.h"
+
+#include "fc/core.h"
+#include "fc/dispatch.h"
 #include "fc/runtime_config.h"
 
 #include "pg/motor.h"
+#include "pg/motor_link.h"
 
 #include "sensors/gyro.h"
 #include "sensors/gyro_init.h"
@@ -65,6 +70,7 @@
 #define VALUE_SCALE                 16          // interface unit: 1/16 DShot step
 #define STATUS_MAX_AGE_US           2000
 #define TEMPERATURE_INTERVAL_US     100000
+#define DIRECTION_CHANGE_US         10000       // motors off, so that the other side takes over the new direction
 
 // Largest rotation period of the telemetry format: 9 bits shifted by 7
 #define TELEMETRY_NO_ROTATION       0x0fff
@@ -81,10 +87,24 @@ static av32_if_status_t status;
 static uint16_t requested[AV32_IF_MOTORS];
 static uint16_t testValue[AV32_IF_MOTORS];
 static bool testBlocked;
+static uint16_t directionFlags;
+static uint32_t directionChangedAtUs;
+static bool directionChanging;
 static uint32_t temperatureUpdatedAtUs;
 static uint32_t temperatureSampleCount;
 static bool outputEnabled;
 static bool statusValid;
+
+static void saveSettings(dispatchEntry_t *self)
+{
+    UNUSED(self);
+
+    if (!ARMING_FLAG(ARMED)) {
+        writeEEPROM();
+    }
+}
+
+static dispatchEntry_t saveSettingsEntry = { saveSettings, 0, NULL, false };
 
 static bool dshotEnable(void)
 {
@@ -96,7 +116,7 @@ static void dshotDisable(void)
 {
     outputEnabled = false;
     memset(command.value, 0, sizeof(command.value));
-    command.flags = 0;
+    command.flags = directionFlags;
     av32LinkSend(&command, motorLinkTicks());
 }
 
@@ -117,6 +137,61 @@ FAST_CODE static void dshotWrite(uint8_t index, float value)
     }
     requested[index] = scaleValue(value);
     command.value[index] = dshotCommandIsProcessing() ? scaleValue(dshotCommandGetCurrent(index)) : requested[index];
+}
+
+// An ESC keeps the direction of its motor and changes it with DShot commands. Here the
+// direction is a setting of Betaflight. Crash flip is not a command: see updateDirection().
+static void handleDshotCommand(unsigned index, unsigned dshotCommand)
+{
+    if (ARMING_FLAG(ARMED)) {
+        return;
+    }
+
+    switch (dshotCommand) {
+    case DSHOT_CMD_SPIN_DIRECTION_1:
+        motorLinkConfigMutable()->reversedMotors &= ~(1 << index);
+        break;
+    case DSHOT_CMD_SPIN_DIRECTION_2:
+        motorLinkConfigMutable()->reversedMotors |= 1 << index;
+        break;
+    case DSHOT_CMD_SAVE_SETTINGS:
+        // Not here in the motor loop: writing takes long
+        dispatchAdd(&saveSettingsEntry, 0);
+        break;
+    default:
+        break;
+    }
+}
+
+// Values below DSHOT_MIN_THROTTLE are commands to an ESC. The other side gets "off".
+FAST_CODE static void takeDshotCommands(void)
+{
+    for (unsigned i = 0; i < dshotMotorCount; i++) {
+        if (command.value[i] && command.value[i] < DSHOT_MIN_THROTTLE * VALUE_SCALE) {
+            handleDshotCommand(i, command.value[i] / VALUE_SCALE);
+            command.value[i] = 0;
+        }
+    }
+}
+
+// The other side changes the direction of a motor only while its value is 0. Crash flip
+// can end in the air with the throttle up, so a change always makes a short pause.
+FAST_CODE static void updateDirection(void)
+{
+    const unsigned allMotors = (1 << AV32_IF_MOTORS) - 1;
+    const unsigned reversed = (motorLinkConfig()->reversedMotors ^ (isCrashFlipModeActive() ? allMotors : 0)) & allMotors;
+    const uint16_t flags = reversed * AV32_IF_REVERSE;
+
+    if (flags != directionFlags) {
+        directionFlags = flags;
+        directionChangedAtUs = micros();
+        directionChanging = true;
+    }
+    if (directionChanging) {
+        directionChanging = cmpTimeUs(micros(), directionChangedAtUs) < DIRECTION_CHANGE_US;
+        memset(command.value, 0, sizeof(command.value));
+    }
+    command.flags |= flags;
 }
 
 static void dshotWriteInt(uint8_t index, uint16_t value)
@@ -192,11 +267,13 @@ FAST_CODE static void dshotUpdateComplete(void)
     if (!dshotCommandQueueEmpty() && !dshotCommandOutputIsEnabled(dshotMotorCount)) {
         memset(command.value, 0, sizeof(command.value));
     }
+    takeDshotCommands();
 
     command.flags = (outputEnabled ? AV32_IF_OUTPUT : 0)
         | (ARMING_FLAG(ARMED) ? AV32_IF_ARMED : 0)
         | (featureIsEnabled(FEATURE_3D) ? AV32_IF_3D : 0);
     updateTestState();
+    updateDirection();
     updateTemperature();
 
     // An armed craft keeps the old answer. After a failsafe or a restart the other side
@@ -368,6 +445,7 @@ bool dshotPwmDevInit(motorDevice_t *device, const motorDevConfig_t *motorConfig)
     useDshotTelemetry = true;
     motorConfigMutable()->dev.useDshotTelemetry = true;
     dshotMotorCount = device->count;
+    dispatchEnable();
     device->vTable = &dshotVTable;
 
     return true;

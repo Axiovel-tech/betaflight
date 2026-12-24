@@ -33,8 +33,11 @@ extern "C" {
 #include "drivers/motor_impl.h"
 #include "drivers/system.h"
 #include "drivers/time.h"
+#include "fc/core.h"
+#include "fc/dispatch.h"
 #include "fc/runtime_config.h"
 #include "pg/motor.h"
+#include "pg/motor_link.h"
 #include "sensors/gyro.h"
 
 uint32_t testCommandBox[sizeof(av32_if_cmd_box_t) / sizeof(uint32_t)];
@@ -42,6 +45,7 @@ uint32_t testStatusBox[sizeof(av32_if_status_box_t) / sizeof(uint32_t)];
 uint32_t SystemCoreClock = 200000000;
 
 motorConfig_t motorConfig_System;
+motorLinkConfig_t motorLinkConfig_System;
 uint8_t armingFlags;
 int16_t debug[DEBUG16_VALUE_COUNT];
 uint8_t debugMode;
@@ -52,6 +56,10 @@ static gyroDev_t gyroDev;
 static uint32_t nowUs;
 static int16_t gyroCelsius;
 static bool telemetryCleaned;
+static bool crashFlip;
+static uint8_t dshotCommand[4];     // in the queue, 0 is none
+static dispatchEntry_t *dispatched;
+static int savedCount;
 
 void f29MemoryBarrierAt(const volatile uint32_t *) { StatusWriter::barrier(); }
 uint32_t getCycleCounter(void) { return nowUs * 200; }
@@ -62,10 +70,15 @@ bool featureIsEnabled(const uint32_t) { return false; }
 gyroDev_t *gyroActiveDev(void) { return &gyroDev; }
 void gyroReadTemperature(void) {}
 int16_t gyroGetTemperature(void) { return gyroCelsius; }
-bool dshotCommandIsProcessing(void) { return false; }
-bool dshotCommandQueueEmpty(void) { return true; }
+static bool isDshotCommandQueued(void) { return dshotCommand[0] || dshotCommand[1] || dshotCommand[2] || dshotCommand[3]; }
+bool dshotCommandIsProcessing(void) { return isDshotCommandQueued(); }
+bool dshotCommandQueueEmpty(void) { return !isDshotCommandQueued(); }
 bool dshotCommandOutputIsEnabled(unsigned) { return true; }
-uint8_t dshotCommandGetCurrent(unsigned) { return 0; }
+uint8_t dshotCommandGetCurrent(unsigned index) { return dshotCommand[index]; }
+bool isCrashFlipModeActive(void) { return crashFlip; }
+void dispatchEnable(void) {}
+void dispatchAdd(dispatchEntry_t *entry, int) { dispatched = entry; }
+void writeEEPROM(void) { savedCount++; }
 void dshotCleanTelemetryData(void) { telemetryCleaned = true; }
 float dshotConvertFromExternal(uint16_t value) { return value; }
 uint16_t dshotConvertToExternal(float value) { return value; }
@@ -93,12 +106,20 @@ protected:
         debugMode = DEBUG_NONE;
         gyroDev = {};
         gyroCelsius = 0;
+        crashFlip = false;
+        memset(dshotCommand, 0, sizeof(dshotCommand));
+        dispatched = nullptr;
+        savedCount = 0;
+        motorLinkConfig_System.reversedMotors = 0;
         nowUs += 10000000;
         device.count = 4;
         motorConfig_System.dev.useDshotTelemetry = false;
         ASSERT_TRUE(dshotPwmDevInit(&device, &config));
         device.vTable->enable();
         writer.start(3);
+        for (int i = 0; i < 100; i++) {
+            runLoop(0);     // the pause after a change of direction by the test before
+        }
     }
 
     av32_if_status_t makeStatus() { return writer.make(getCycleCounter()); }
@@ -429,6 +450,79 @@ TEST_F(F29Motor, ZeroDegreesIsATemperatureIfTheGyroCanReadIt)
     gyroDev.detectedEXTI = 2;
     nowUs += 100000;
     EXPECT_EQ(0, runLoop(0).imu_temp_0c1);
+}
+
+// Crash flip turns all motors against their normal direction. The other side changes the
+// direction only while the value is 0.
+TEST_F(F29Motor, CrashFlipReversesAllMotorsAfterAPause)
+{
+    motorLinkConfig_System.reversedMotors = 0b0101;
+    armingFlags = ARMED;
+    for (int i = 0; i < 100; i++) {
+        writer.send(makeStatus());
+        runLoop(1000);
+    }
+    av32_if_cmd_t command = runLoop(1000);
+    EXPECT_EQ(0b0101 * AV32_IF_REVERSE, command.flags & 15 * AV32_IF_REVERSE);
+    EXPECT_EQ(16000, command.value[0]);
+
+    crashFlip = true;
+    int pausedLoops = 0;
+    do {
+        writer.send(makeStatus());
+        command = runLoop(1000);
+        EXPECT_EQ(0b1010 * AV32_IF_REVERSE, command.flags & 15 * AV32_IF_REVERSE);
+        pausedLoops++;
+    } while (command.value[0] == 0 && pausedLoops < 1000);
+    EXPECT_GE(pausedLoops, 80);
+    EXPECT_LE(pausedLoops, 82);
+}
+
+TEST_F(F29Motor, DisabledMotorsKeepTheirDirection)
+{
+    motorLinkConfig_System.reversedMotors = 0b0011;
+    runLoop(0);
+    device.vTable->disable();
+    av32_if_cmd_t command;
+    StatusWriter::copyWords(&command, &commandBox->slot[commandBox->current & 1], sizeof(command));
+    EXPECT_EQ(0b0011 * AV32_IF_REVERSE, command.flags);
+}
+
+// The Configurator sets the direction of a motor with DShot commands
+TEST_F(F29Motor, DshotCommandsSetAndSaveTheDirection)
+{
+    writer.send(makeStatus());
+    dshotCommand[2] = DSHOT_CMD_SPIN_DIRECTION_2;
+    av32_if_cmd_t command = runLoop(0);
+    EXPECT_EQ(0b0100, motorLinkConfig()->reversedMotors);
+    EXPECT_EQ(0, command.value[2]) << "a DShot command is not a throttle";
+    EXPECT_EQ(4 * AV32_IF_REVERSE, command.flags & 15 * AV32_IF_REVERSE);
+    EXPECT_EQ(nullptr, dispatched);
+
+    dshotCommand[2] = DSHOT_CMD_SAVE_SETTINGS;
+    runLoop(0);
+    ASSERT_NE(nullptr, dispatched);
+    EXPECT_EQ(0, savedCount) << "written in the motor loop";
+    dispatched->dispatch(dispatched);
+    EXPECT_EQ(1, savedCount);
+
+    // The CLI sends commands as values, without the queue
+    dshotCommand[2] = 0;
+    device.vTable->writeInt(2, DSHOT_CMD_SPIN_DIRECTION_1);
+    device.vTable->updateComplete();
+    EXPECT_EQ(0, motorLinkConfig()->reversedMotors);
+}
+
+TEST_F(F29Motor, ArmedCraftIgnoresDirectionCommands)
+{
+    armingFlags = ARMED;
+    writer.send(makeStatus());
+    dshotCommand[1] = DSHOT_CMD_SPIN_DIRECTION_2;
+    runLoop(0);
+    dshotCommand[1] = DSHOT_CMD_SAVE_SETTINGS;
+    runLoop(0);
+    EXPECT_EQ(0, motorLinkConfig()->reversedMotors);
+    EXPECT_EQ(nullptr, dispatched);
 }
 
 } // namespace
