@@ -43,6 +43,7 @@
 
 #include "rtdma.h"
 #include "spi.h"
+#include "sysctl.h"
 
 // The clock is SYSCLK / divider with a divider of 4 to 128 (TRM SPRUJ79C
 // 37.3.5). High-speed mode stays off, because only the pins of datasheet table
@@ -123,6 +124,21 @@ static FAST_CODE_NOINLINE void spiConfigure(uint32_t base, uint16_t divider, boo
     SPI_enableModule(base);
 }
 
+// After a reset of CPU3 alone the FIFOs can still hold words of the transfer before
+void f29SpiStart(spiDevice_e device)
+{
+    static const uint16_t clock[SPIDEV_COUNT] = {
+        SYSCTL_PERIPH_CLK_SPIA, SYSCTL_PERIPH_CLK_SPIB, SYSCTL_PERIPH_CLK_SPIC, SYSCTL_PERIPH_CLK_SPID, SYSCTL_PERIPH_CLK_SPIE,
+    };
+    const uint32_t base = F29_BASE(spiHardware[device].reg);
+
+    f29EnablePeripheralClock(clock[device]);
+    SPI_disableModule(base);
+    SPI_enableFIFO(base);
+    SPI_resetTxFIFO(base);
+    SPI_resetRxFIFO(base);
+}
+
 void spiInitDevice(spiDevice_e device)
 {
     const spiDevice_t *spi = &spiDevice[device];
@@ -135,10 +151,8 @@ void spiInitDevice(spiDevice_e device)
     IOInit(IOGetByTag(spi->miso), OWNER_SPI_SDI, RESOURCE_INDEX(device));
     IOInit(IOGetByTag(spi->mosi), OWNER_SPI_SDO, RESOURCE_INDEX(device));
 
-    const uint32_t base = F29_BASE(spi->dev);
-    SPI_disableModule(base);
-    SPI_enableFIFO(base);
-    spiConfigure(base, SPI_MAX_DIVIDER, spi->leadingEdge);
+    f29SpiStart(device);
+    spiConfigure(F29_BASE(spi->dev), SPI_MAX_DIVIDER, spi->leadingEdge);
 }
 
 uint16_t spiCalculateDivider(uint32_t freq)

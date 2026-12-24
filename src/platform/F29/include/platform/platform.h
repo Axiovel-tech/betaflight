@@ -109,6 +109,11 @@ typedef struct { uint32_t reg; } TIM_ICInitTypeDef;
 #define SCHEDULER_DELAY_LIMIT           10
 
 extern uint32_t SystemCoreClock;
+
+// Each CPU has its own clock gates, so only CPU3 can start the clock of a peripheral that
+// belongs to CPU3. The parameter is a SysCtl_PeripheralPCLOCKCR.
+void f29EnablePeripheralClock(uint32_t peripheral);
+
 extern uint32_t systemUniqueId[3];
 #define U_ID_0                          (systemUniqueId[0])
 #define U_ID_1                          (systemUniqueId[1])

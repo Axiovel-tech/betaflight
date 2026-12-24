@@ -41,3 +41,4 @@ dmaIdentifier_e dmaGetFreeIdentifier(void);
 void f29DmaInit(void);
 uint32_t f29DmaChannelBase(const dmaChannelDescriptor_t *descriptor);
 DMA_Trigger f29SpiTxTrigger(spiDevice_e device);
+void f29SpiStart(spiDevice_e device);

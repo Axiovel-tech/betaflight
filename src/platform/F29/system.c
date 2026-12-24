@@ -68,6 +68,14 @@ void systemInit(void)
     __enable_irq();
 }
 
+void f29EnablePeripheralClock(uint32_t peripheral)
+{
+    SysCtl_enablePeripheral((SysCtl_PeripheralPCLOCKCR)peripheral);
+    for (int i = 0; i < 10; i++) {      // TRM SPRUJ79C 2.6.3.3
+        NOP;
+    }
+}
+
 void systemReset(void)
 {
     // CPU1 also uses the pins and clocks, so let it stop the motors and do the reset

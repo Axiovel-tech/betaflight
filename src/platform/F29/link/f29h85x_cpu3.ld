@@ -26,7 +26,8 @@ MEMORY
     FLASH0 (RX)  : o = 0x10401100, l = 0x0007EF00
     FLASH1 (RX)  : o = 0x10500000, l = 0x00080000
     CPA    (RWX) : o = 0x20110000, l = 0x00010000   /* program-optimised RAM */
-    CDA    (RW)  : o = 0x20120000, l = 0x0002F000   /* data-optimised RAM */
+    CDA    (RW)  : o = 0x20120000, l = 0x0002C000   /* data-optimised RAM */
+    STACK  (RW)  : o = 0x2014C000, l = 0x00003000   /* grows upwards into the unused rest */
     LINK   (RW)  : o = 0x2014F000, l = 0x00001000   /* last 4 KB: shared with CPU1 */
 }
 
@@ -58,11 +59,11 @@ SECTIONS
         __pg_resetdata_end = .;
     } > FLASH1, palign(16)
 
-    .stack        : {} > CDA
     .noinit       : {} > CDA, type = NOINIT
     .data         : {} > CDA
     .bss          : {} > CDA
     .sysmem       : {} > CDA
+    .stack        : {} > STACK
 
     .f29_link     : {} > LINK, type = NOINIT
 }

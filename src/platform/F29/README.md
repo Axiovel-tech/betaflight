@@ -38,14 +38,20 @@ Pins: `PA0` is GPIO0, `PB0` is GPIO32, `PG31` is GPIO223. GPIO224 and above have
 ## What CPU1 must do before it starts CPU3
 
 - Set flash bank mode 2, the boot address `0x10401000` and the NMI vector `0x10401040` of CPU3.
-- Set the PLL, and enable the clocks of the peripherals that CPU3 uses. Give these peripherals to CPU3.
+- Set the PLL, and let CPU3 read its registers.
+- Set `CPUSEL` of the peripherals that CPU3 uses (SPI, UART, RTDMA) to CPU3. Then a reset of CPU3 also resets
+  them, and CPU3 starts their clocks itself: each CPU has its own clock gates (TRM 2.6.3.3). Do this before
+  each start of CPU3, and leave its `PCLKCR` registers unlocked.
 - Set direction, multiplexer, pull-up, qualification and inversion of all pins. Let CPU3 write its outputs.
 - Connect the pins of the external interrupts with the input crossbar.
-- Give CPU3 one RTDMA controller, with access to CDA RAM and to the SPI ports.
+- Give CPU3 one RTDMA controller, with access to CDA RAM and to the SPI ports. For RTDMA2, first switch off the
+  lockstep of the two controllers, which is on after a reset (TRM 12.9.1.1).
+- Switch off the prefetch of CPU3's flash interface before a reset of CPU3 alone. With the prefetch on, such a
+  reset can cause an NMI (errata), and the NMI handler here resets again.
 - Give LINK2 of CPU3 read, write and execute rights on CPA RAM, and read and write rights on CDA RAM.
 - Clear the data line buffer bits of CPU1 and CPU3 in `MEM_DLB_CONFIG`. With the buffer on, a CPU can read
   old data from shared RAM (errata, MEMSS advisory).
-- Start the ADC conversions.
+- Start the ADC conversions, and let CPU3 read the results.
 - Reset CPU3 when a message has the request `AV32_IF_REQ_RESTART_FC`.
 
 The last 4 KB of CDA RAM (`0x2014F000`) are free for the message boxes. The linker puts nothing there.
@@ -115,7 +121,10 @@ Betaflight does not arm in the first 3 s, and an arm switch that is on too early
 - An NMI or an unexpected interrupt resets CPU3. The messages stop, and CPU1 then stops the motors.
 - `systemReset()` first asks CPU1. If nothing happens in 100 ms, the watchdog resets CPU3 only.
 - While the craft is disarmed and CPU1 is absent, has another interface version or is not ready, all motor
-  values are 0. A motor test does not run either.
+  values are 0. A motor test does not run either. After that, and after a flight, a test value that is still
+  set stays without effect until the user has set all values to 0.
+- An armed craft does not answer a new challenge of CPU1. After a failsafe or a restart of CPU1 that did not keep
+  its state, the pilot must disarm and arm again.
 - The telemetry is always on. The driver sets `dshot_bidir`, because without it Betaflight shows 0 rpm.
 - Betaflight does not arm until CPU1 reports that it is ready: before that, the motors have no telemetry.
 - The gyro temperature is sent as "unknown" if the gyro driver has no reading.

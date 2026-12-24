@@ -35,6 +35,7 @@
 #include "drivers/serial_uart_impl.h"
 
 #include "interrupt.h"
+#include "sysctl.h"
 #include "uart.h"
 
 #define UART_RX_INTERRUPTS  (UART_INT_RX | UART_INT_RT)
@@ -141,28 +142,33 @@ FAST_CODE void uartEnableTxInterrupt(uartPort_t *uartPort)
 FAST_CODE void uartIrqHandler(uartPort_t *s)
 {
     const uint32_t base = F29_BASE(s->USARTx);
-    const uint32_t status = UART_getInterruptStatus(base, UART_MASKED_INT);
+    uint32_t status = UART_getInterruptStatus(base, UART_MASKED_INT);
 
-    UART_clearInterruptStatus(base, status);
+    do {
+        UART_clearInterruptStatus(base, status);
 
-    if (status & UART_RX_INTERRUPTS) {
-        while (UART_isDataAvailable(base)) {
-            const uint8_t ch = UART_readCharNonBlocking(base);
-            if (s->port.rxCallback) {
-                s->port.rxCallback(ch, s->port.rxCallbackData);
-            } else {
-                s->port.rxBuffer[s->port.rxBufferHead] = ch;
-                s->port.rxBufferHead = (s->port.rxBufferHead + 1) % s->port.rxBufferSize;
+        if (status & UART_RX_INTERRUPTS) {
+            while (UART_isDataAvailable(base)) {
+                const uint8_t ch = UART_readCharNonBlocking(base);
+                if (s->port.rxCallback) {
+                    s->port.rxCallback(ch, s->port.rxCallbackData);
+                } else {
+                    s->port.rxBuffer[s->port.rxBufferHead] = ch;
+                    s->port.rxBufferHead = (s->port.rxBufferHead + 1) % s->port.rxBufferSize;
+                }
             }
         }
-    }
 
-    if (status & UART_INT_TX) {
-        uartFillTxFifo(s);
-    }
+        if (status & UART_INT_TX) {
+            uartFillTxFifo(s);
+        }
 
-    // PIPE only sees the next interrupt after this (TRM SPRUJ79C, UART chapter)
-    UART_clearGlobalInterruptFlag(base);
+        // PIPE only sees the next interrupt after this (TRM SPRUJ79C, UART chapter). The
+        // TRM does not say if an event from before the clear still gives an interrupt, so
+        // look again.
+        UART_clearGlobalInterruptFlag(base);
+        status = UART_getInterruptStatus(base, UART_MASKED_INT);
+    } while (status);
 }
 
 void uartReconfigure(uartPort_t *uartPort)
@@ -213,6 +219,11 @@ uartPort_t *serialUART(uartDevice_t *uartdev, uint32_t baudRate, portMode_e mode
         IOInit(IOGetByTag(uartdev->rx.pin), ownerTxRx + 1, ownerIndex);
     }
 
+    static const uint16_t clock[UARTDEV_COUNT] = {
+        SYSCTL_PERIPH_CLK_UARTA, SYSCTL_PERIPH_CLK_UARTB, SYSCTL_PERIPH_CLK_UARTC,
+        SYSCTL_PERIPH_CLK_UARTD, SYSCTL_PERIPH_CLK_UARTE, SYSCTL_PERIPH_CLK_UARTF,
+    };
+    f29EnablePeripheralClock(clock[uartDeviceIdxFromIdentifier(hardware->identifier)]);
     UART_disableInterrupt(F29_BASE(hardware->reg), UART_RX_INTERRUPTS | UART_INT_TX);
     f29InterruptAttach(hardware->irqn, uartIrq[uartDeviceIdxFromIdentifier(hardware->identifier)], hardware->rxPriority);
 

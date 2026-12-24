@@ -32,13 +32,14 @@
 
 #include "interrupt.h"
 #include "rtdma.h"
+#include "sysctl.h"
 
 #if F29_DMA_CONTROLLER == 1
-#define DMA_CONTROLLER_BASE     RTDMA1_BASE
+#define DMA_CONTROLLER_CLOCK    SYSCTL_PERIPH_CLK_RTDMA1
 #define DMA_CHANNEL_BASE(n)     RTDMA1CH ## n ## _BASE
 #define DMA_FIRST_INTERRUPT     INT_RTDMA1CH1
 #elif F29_DMA_CONTROLLER == 2
-#define DMA_CONTROLLER_BASE     RTDMA2_BASE
+#define DMA_CONTROLLER_CLOCK    SYSCTL_PERIPH_CLK_RTDMA2
 #define DMA_CHANNEL_BASE(n)     RTDMA2CH ## n ## _BASE
 #define DMA_FIRST_INTERRUPT     INT_RTDMA2CH1
 #else
@@ -84,8 +85,11 @@ void f29DmaInit(void)
     }
     initialised = true;
 
-    DMA_initController(DMA_CONTROLLER_BASE);
+    f29EnablePeripheralClock(DMA_CONTROLLER_CLOCK);
+    // Not DMA_initController(): its hard reset would also clear the access rights that
+    // CPU1 has set
     for (unsigned i = 0; i < F29_DMA_CHANNEL_COUNT; i++) {
+        DMA_triggerSoftReset(dmaChannelBase[i]);
         dmaDescriptors[i].channel = i;
     }
 }

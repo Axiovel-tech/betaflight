@@ -119,8 +119,7 @@ bool ws2811LedStripHardwareInit(void)
     ledSpiBase = F29_BASE(spiHardware[device].reg);
 
     const uint32_t divider = SystemCoreClock / LED_SPI_CLOCK_HZ;
-    SPI_disableModule(ledSpiBase);
-    SPI_enableFIFO(ledSpiBase);
+    f29SpiStart(device);
     SPI_setConfig(ledSpiBase, SystemCoreClock, SPI_PROT_POL0PHA1, SPI_MODE_CONTROLLER, SystemCoreClock / divider, 16);
     SPI_enableModule(ledSpiBase);
 
