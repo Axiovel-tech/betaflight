@@ -46,6 +46,7 @@ constexpr uint8_t CTRL9 = 0x18;
 constexpr uint8_t OUT_TEMP_L = 0x20;
 constexpr uint8_t OUTX_L_A = 0x28;
 constexpr uint8_t HAODR_CFG = 0x62;
+constexpr uint8_t IF_CFG = 0x03;
 
 enum class Variant { Dsv16x, Dsv32x, Dsk320x };
 
@@ -300,6 +301,7 @@ TEST_P(AccgyroSpiLsm6dsv, ConfiguresHighAccuracyRatesFiltersAndFullScale)
     EXPECT_EQ(1u, mpuInitCalls);
     EXPECT_EQ(0x19, registers[CTRL1]); // 1 kHz accel, high accuracy mode
     EXPECT_EQ(0x1c, registers[CTRL2]); // 8 kHz gyro, high accuracy mode
+    EXPECT_EQ(0x01, registers[IF_CFG]); // I2C and I3C off
     EXPECT_EQ(0x01, registers[HAODR_CFG]);
     EXPECT_EQ(0x44, registers[CTRL3]); // Block-data update and address increment
     EXPECT_EQ(is32x() || is320x() ? 0x0c : 0x04, registers[CTRL6]);

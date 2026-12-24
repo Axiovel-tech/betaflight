@@ -1119,6 +1119,9 @@ static bool lsm6dsvConfigure(const extDevice_t *dev, uint8_t whoAmI, bool is32x)
         uint8_t reg;
         uint8_t value;
     } config[] = {
+        // I2C and I3C stay active while CS is high. Switch them off, so that traffic to
+        // other devices on the bus cannot look like a transfer to the gyro.
+        { LSM6DSV_IF_CFG, LSM6DSV_IF_CFG_I2C_I3C_DISABLE },
         // Autoincrement block reads and hold each output word until both bytes are read.
         { LSM6DSV_CTRL3, LSM6DSV_CTRL3_IF_INC | LSM6DSV_CTRL3_BDU },
         // Configure HAODR mode on both sensors while both remain powered down.
