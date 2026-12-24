@@ -123,6 +123,7 @@ static bool lockstepEnabled = false;
 static uint64_t lockstepTimeUs = 0;     // the virtual clock
 static uint64_t lockstepStateUs = 0;    // virtual time of the packet in fdmPkt
 static bool lockstepStatePending = false;
+static bool lockstepRcPending = false;  // rcPkt applies with the next state packet
 static char simulator_ip[32] = "127.0.0.1";
 
 static const char *configFilePath = NULL;
@@ -546,7 +547,13 @@ static void lockstepReceiveState(void)
             sendServoPackets();
         }
 
-        while (udpRecv(&stateLink, &fdmPkt, sizeof(fdm_packet), 10) != sizeof(fdm_packet)) {
+        int n;
+        while ((n = udpRecv(&stateLink, &fdmPkt, sizeof(fdm_packet), 10)) != sizeof(fdm_packet)) {
+            if (n == sizeof(rc_packet)) {
+                memcpy(&rcPkt, &fdmPkt, sizeof(rc_packet));
+                lockstepRcPending = true;
+                continue;
+            }
             dyad_update();
             waitedMs += 10;
             if (waitedMs == LOCKSTEP_STALL_MS) {
@@ -573,21 +580,21 @@ static void lockstepReceiveState(void)
 
     lockstepStatePending = true;
 
-    // Serial data and RC packets that were sent before the state packet are here now
+    // Serial data that was sent before the state packet
     dyad_update();
 }
 
-static void lockstepReceiveRc(void)
+// The network keeps the order of the packets on one port only. An RC packet that
+// comes on the state port thus always applies with the same state packet. For one
+// that comes on the RC port this is not sure.
+static void lockstepApplyRc(void)
 {
-    static bool rcPending = false;
-
-    // An RC packet with a later timestamp waits for its state packet
-    while (rcPending || udpRecv(&rcLink, &rcPkt, sizeof(rc_packet), 0) == sizeof(rc_packet)) {
-        rcPending = rcPkt.timestamp > fdmPkt.timestamp;
-        if (rcPending) {
-            break;
-        }
+    while (udpRecv(&rcLink, &rcPkt, sizeof(rc_packet), 0) == sizeof(rc_packet)) {
+        lockstepRcPending = true;
+    }
+    if (lockstepRcPending) {
         rxUpdateUdpChannels(rcPkt.channels, SIMULATOR_MAX_RC_CHANNELS);
+        lockstepRcPending = false;
     }
 }
 
@@ -619,7 +626,7 @@ static void lockstepAdvance(uint32_t us)
         }
         lockstepTimeUs = lockstepStateUs;
         lockstepStatePending = false;
-        lockstepReceiveRc();
+        lockstepApplyRc();
         updateState(&fdmPkt);
     }
     lockstepTimeUs = endUs;

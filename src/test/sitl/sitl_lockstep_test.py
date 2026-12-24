@@ -12,8 +12,9 @@ time. Its runs must be different from each other. This shows that the comparison
 can fail.
 
 Protocol of the lockstep mode, as seen from a simulator:
-  1. Send the RC packets for time t (UDP 9004). An RC packet with a timestamp
-     later than the state packet waits, so it can be sent one step early.
+  1. Send the RC packet for time t, if there is one, to the state port (UDP 9003)
+     from the socket that sends the state packets. SITL also reads the usual RC
+     port (UDP 9004), but the network does not keep the order between two ports.
   2. Send the state packet for time t (UDP 9003).
   3. Wait for the answer (UDP 9001 and 9002). It contains the motor output at
      time t. Do not send the next state packet before the answer arrives.
@@ -74,8 +75,7 @@ class Script:
         rc_every = max(1, round(rate_hz * RC_INTERVAL_S))
         for step in range(self.steps):
             t = step / rate_hz
-            # The RC packet for the next step goes out one step early
-            rc = self.rc((step + 1) / rate_hz, duration_s) if (step + 1) % rc_every == 0 else None
+            rc = self.rc(t, duration_s) if step % rc_every == 0 else None
             self.packets.append((t, rc, self.state(t, duration_s, rng)))
 
     @staticmethod
@@ -193,13 +193,13 @@ def run(binary, script, args, lockstep):
                 else:
                     log.seek(0)
                     raise RuntimeError("SITL does not answer:\n" + log.read()[-2000:])
-                while answer(pwm, 0.1) or answer(raw, 0):
+                while answer(pwm, 0.5) or answer(raw, 0):
                     pass
 
                 start = time.monotonic()
                 for t, rc, state in script.packets[1:]:
                     if rc:
-                        out.sendto(rc, ("127.0.0.1", RC_PORT))
+                        out.sendto(rc, ("127.0.0.1", FDM_PORT if lockstep else RC_PORT))
                     if not lockstep:
                         time.sleep(max(0.0, start + t - time.monotonic()))
                     out.sendto(state, ("127.0.0.1", FDM_PORT))
