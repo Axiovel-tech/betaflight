@@ -67,3 +67,8 @@
 	url = https://github.com/unicmicro/UM324xF-SDK.git
 	ignore = dirty
 	update = none
+[submodule "lib/modules/f29h85x-sdk"]
+	path = lib/modules/f29h85x-sdk
+	url = https://github.com/TexasInstruments/f29h85x-sdk.git
+	ignore = dirty
+	update = none
