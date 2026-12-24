@@ -48,6 +48,7 @@
 #include "fc/runtime_config.h"
 
 #include "sensors/gyro.h"
+#include "sensors/gyro_init.h"
 
 #include "av32_link.h"
 
@@ -77,6 +78,7 @@ static av32_if_cmd_t command;
 static av32_if_status_t status;
 static uint16_t testValue[AV32_IF_MOTORS];
 static uint32_t temperatureUpdatedAtUs;
+static uint32_t temperatureSampleCount;
 static bool outputEnabled;
 
 static bool dshotEnable(void)
@@ -141,10 +143,19 @@ FAST_CODE_NOINLINE static void updateTemperature(void)
     }
     temperatureUpdatedAtUs = now;
 
+    // The gyro driver keeps the last value. Only a data-ready interrupt since the last
+    // time shows that the value is new.
+    const uint32_t gyroSampleCount = gyroActiveDev()->detectedEXTI;
+    if (gyroSampleCount == temperatureSampleCount) {
+        return;
+    }
+    temperatureSampleCount = gyroSampleCount;
+
     // Without a reading the value must be "unknown" and not 0 degrees
     gyroReadTemperature();
     const int16_t celsius = gyroGetTemperature();
     command.imu_temp_0c1 = celsius ? celsius * 10 : AV32_IF_NO_TEMP;
+    command.imu_count++;
 }
 
 FAST_CODE static void dshotUpdateComplete(void)

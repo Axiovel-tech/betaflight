@@ -69,6 +69,7 @@ writes, so a test on hardware must confirm it.
 | UART DMA | UARTs use interrupts |
 | Watchdog | Off. Only `systemReset()` uses it |
 | `AV32_IF_STAND` flag, save and update requests | Never sent |
+| `warnings` in the status | Not shown to the pilot and not logged yet |
 | Settings in the internal flash | Not possible with TI's flash API: its licence is not compatible with the GPL. Settings need an external flash chip |
 | Timers, servos, LED strip, camera control, soft serial, PPM and PWM receivers, SPI receivers, transponder, 4-way interface, HC-SR04, RTC6705 | Compiled out in `target.h` |
 | USB | The device has none |
@@ -79,6 +80,7 @@ writes, so a test on hardware must confirm it.
 - `systemReset()` first asks CPU1. If nothing happens in 100 ms, the watchdog resets CPU3 only.
 - Betaflight does not arm until CPU1 reports that it is ready: before that, the motors have no telemetry.
 - The gyro temperature is sent as "unknown" if the gyro driver has no reading.
+  Its count stops when the data-ready interrupts of the gyro stop.
 
 ## Licences
 

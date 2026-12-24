@@ -74,6 +74,13 @@
 #define AV32_IF_ST_UPDATING   9u
 #define AV32_IF_ST_FAULT      10u
 
+/* av32_if_status_t.warnings */
+#define AV32_IF_WARN_GYRO_HOT  0x0001u /* above 85 degC; power is not reduced */
+#define AV32_IF_WARN_GYRO_LOST 0x0002u /* no new gyro temperature for 1 s */
+#define AV32_IF_WARN_SENSOR    0x0004u /* a board temperature sensor failed */
+#define AV32_IF_WARN_HEAT      0x0008u /* the ceiling will fall soon */
+#define AV32_IF_WARN_LAND      0x0010u /* last resort active */
+
 typedef struct {
     uint32_t magic;
     uint32_t version;      /* AV32_IF_VERSION */
@@ -96,7 +103,7 @@ typedef struct {
     uint32_t arm_token;    /* echo of arm_challenge */
     uint16_t value[AV32_IF_MOTORS];  /* DShot value x 16 */
     int16_t  imu_temp_0c1; /* gyro, 0.1 degC, or AV32_IF_NO_TEMP */
-    uint16_t reserved;
+    uint16_t imu_count;    /* changes with every new gyro reading */
     uint32_t crc;
 } av32_if_cmd_t;
 
@@ -127,7 +134,7 @@ typedef struct {
     uint16_t request_done;    /* last request_id finished */
     uint16_t restarts;
     uint16_t heat_used;       /* 0..1000; the ceiling falls at 1000 */
-    uint16_t reserved;
+    uint16_t warnings;        /* AV32_IF_WARN_ bits, for the pilot */
     av32_if_motor_t motor[AV32_IF_MOTORS];
     uint32_t crc;
 } av32_if_status_t;
