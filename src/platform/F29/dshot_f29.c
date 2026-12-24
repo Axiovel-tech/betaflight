@@ -1,0 +1,290 @@
+/*
+ * This file is part of Betaflight.
+ *
+ * Betaflight is free software. You can redistribute this software
+ * and/or modify this software under the terms of the GNU General
+ * Public License as published by the Free Software Foundation,
+ * either version 3 of the License, or (at your option) any later
+ * version.
+ *
+ * Betaflight is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+ *
+ * See the GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public
+ * License along with this software.
+ *
+ * If not, see <http://www.gnu.org/licenses/>.
+ */
+
+/*
+ * Motor driver. CPU1 runs the motor control program, so there is no DShot signal:
+ * the values that a DShot frame would carry go to CPU1 through shared memory. The
+ * telemetry comes back in the same way and is put into the form that
+ * drivers/dshot.c expects.
+ */
+
+#include <math.h>
+#include <string.h>
+
+#include "platform.h"
+
+#ifdef USE_DSHOT
+
+#include "common/maths.h"
+#include "common/utils.h"
+
+#include "config/feature.h"
+
+#include "drivers/dshot.h"
+#include "drivers/dshot_command.h"
+#include "drivers/motor.h"
+#include "drivers/motor_impl.h"
+#include "drivers/system.h"
+#include "drivers/time.h"
+
+#include "fc/runtime_config.h"
+
+#include "sensors/gyro.h"
+
+#include "av32_link.h"
+
+// The board configuration gives the addresses that both CPUs agreed on
+#ifndef F29_LINK_COMMAND_ADDRESS
+#define F29_LINK_COMMAND_ADDRESS    0
+#endif
+#ifndef F29_LINK_STATUS_ADDRESS
+#define F29_LINK_STATUS_ADDRESS     0
+#endif
+
+#define VALUE_SCALE                 16          // interface unit: 1/16 DShot step
+#define STATUS_MAX_AGE_US           2000
+#define TEMPERATURE_INTERVAL_US     100000
+
+// Largest rotation period of the telemetry format: 9 bits shifted by 7
+#define TELEMETRY_NO_ROTATION       0x0fff
+#define TELEMETRY_PERIOD_BITS       9
+#define TELEMETRY_MAX_EXPONENT      7
+
+bool useDshotTelemetry = false;
+
+// The CLI shows these times. No signal changes direction here, so they stay 0.
+FAST_DATA_ZERO_INIT dshotTelemetryCycleCounters_t dshotDMAHandlerCycleCounters;
+
+static av32_if_cmd_t command;
+static av32_if_status_t status;
+static uint16_t testValue[AV32_IF_MOTORS];
+static uint32_t temperatureUpdatedAtUs;
+static bool outputEnabled;
+
+static bool dshotEnable(void)
+{
+    outputEnabled = true;
+    return true;
+}
+
+static void dshotDisable(void)
+{
+    outputEnabled = false;
+    memset(command.value, 0, sizeof(command.value));
+    command.flags = 0;
+    av32LinkSend(&command, getCycleCounter());
+}
+
+static bool dshotIsMotorEnabled(unsigned index)
+{
+    return outputEnabled && index < dshotMotorCount;
+}
+
+FAST_CODE static void dshotWrite(uint8_t index, float value)
+{
+    if (index >= dshotMotorCount) {
+        return;
+    }
+    if (dshotCommandIsProcessing()) {
+        value = dshotCommandGetCurrent(index);
+    }
+    command.value[index] = lrintf(constrainf(value, 0, DSHOT_MAX_THROTTLE) * VALUE_SCALE);
+}
+
+static void dshotWriteInt(uint8_t index, uint16_t value)
+{
+    dshotWrite(index, value);
+}
+
+// CPU1 runs the motors of a disarmed craft only as a test, and only while the
+// test counter changes
+FAST_CODE static void updateTestState(void)
+{
+    if (ARMING_FLAG(ARMED)) {
+        return;
+    }
+    for (unsigned i = 0; i < dshotMotorCount; i++) {
+        const uint16_t value = command.value[i] >= DSHOT_MIN_THROTTLE * VALUE_SCALE ? command.value[i] : 0;
+        if (value) {
+            command.flags |= AV32_IF_TEST;
+        }
+        if (value != testValue[i]) {
+            testValue[i] = value;
+            command.test_count++;
+        }
+    }
+}
+
+FAST_CODE_NOINLINE static void updateTemperature(void)
+{
+    const timeUs_t now = micros();
+    if (cmpTimeUs(now, temperatureUpdatedAtUs) < TEMPERATURE_INTERVAL_US) {
+        return;
+    }
+    temperatureUpdatedAtUs = now;
+
+    // Without a reading the value must be "unknown" and not 0 degrees
+    gyroReadTemperature();
+    const int16_t celsius = gyroGetTemperature();
+    command.imu_temp_0c1 = celsius ? celsius * 10 : AV32_IF_NO_TEMP;
+}
+
+FAST_CODE static void dshotUpdateComplete(void)
+{
+    // Between two repeats of a DShot command a real ESC gets no frame. CPU1 needs a
+    // new message in each loop, so send "stop".
+    if (!dshotCommandQueueEmpty() && !dshotCommandOutputIsEnabled(dshotMotorCount)) {
+        memset(command.value, 0, sizeof(command.value));
+    }
+
+    command.flags = (outputEnabled ? AV32_IF_OUTPUT : 0)
+        | (ARMING_FLAG(ARMED) ? AV32_IF_ARMED : 0)
+        | (featureIsEnabled(FEATURE_3D) ? AV32_IF_3D : 0);
+    updateTestState();
+    updateTemperature();
+    command.arm_token = status.arm_challenge;
+
+    av32LinkSend(&command, getCycleCounter());
+}
+
+// Betaflight's decoder wants the period of one electrical rotation in microseconds
+// as eeem mmmm mmmm
+FAST_CODE static uint16_t encodePeriod(uint32_t stepTicks)
+{
+    if (!stepTicks) {
+        return TELEMETRY_NO_ROTATION;
+    }
+    uint32_t period = clockCyclesToMicros(stepTicks * 6);
+    unsigned exponent = 0;
+    while (period >= (1U << TELEMETRY_PERIOD_BITS)) {
+        period >>= 1;
+        exponent++;
+    }
+    if (exponent > TELEMETRY_MAX_EXPONENT) {
+        return TELEMETRY_NO_ROTATION;
+    }
+    return (exponent << TELEMETRY_PERIOD_BITS) | MAX(period, 1U);
+}
+
+static bool isMotorControlReady(void)
+{
+    switch (status.state) {
+    case AV32_IF_ST_READY:
+    case AV32_IF_ST_ARMED:
+    case AV32_IF_ST_TEST:
+        return true;
+    default:
+        return false;
+    }
+}
+
+FAST_CODE static bool dshotDecodeTelemetry(void)
+{
+    const bool received = av32LinkReceive(&status, getCycleCounter(), clockMicrosToCycles(STATUS_MAX_AGE_US));
+
+    // Betaflight does not arm while a motor has no telemetry. So a motor control
+    // program that is absent, does not match or is not ready prevents arming.
+    if (!ARMING_FLAG(ARMED) && !(received && isMotorControlReady())) {
+        dshotCleanTelemetryData();
+        return true;
+    }
+
+    for (unsigned i = 0; i < dshotMotorCount; i++) {
+        dshotTelemetryMotorState_t *motorState = &dshotTelemetryState.motorState[i];
+
+        if (!received) {
+            motorState->rawValue = DSHOT_TELEMETRY_INVALID;
+            dshotTelemetryState.invalidPacketCount++;
+            continue;
+        }
+
+        const av32_if_motor_t *motor = &status.motor[i];
+        const uint16_t celsius = constrain(motor->temp_0c1 / 10, 0, 255);
+
+        motorState->rawValue = encodePeriod(motor->step_ticks);
+        motorState->telemetryData[DSHOT_TELEMETRY_TYPE_TEMPERATURE] = celsius;
+        motorState->telemetryData[DSHOT_TELEMETRY_TYPE_VOLTAGE] = MIN(status.bus_10mv / 25, 255);      // 0.25 V
+        motorState->telemetryData[DSHOT_TELEMETRY_TYPE_CURRENT] = constrain(motor->current_10ma / 100, 0, 255); // 1 A
+        motorState->telemetryTypes |= (1 << DSHOT_TELEMETRY_TYPE_TEMPERATURE)
+            | (1 << DSHOT_TELEMETRY_TYPE_VOLTAGE)
+            | (1 << DSHOT_TELEMETRY_TYPE_CURRENT);
+        motorState->maxTemp = MAX(motorState->maxTemp, celsius);
+        dshotTelemetryState.readCount++;
+    }
+    dshotTelemetryState.rawValueState = DSHOT_RAW_VALUE_STATE_NOT_PROCESSED;
+
+    return true;
+}
+
+static bool dshotIsMotorIdle(unsigned index)
+{
+    return index >= dshotMotorCount || command.value[index] == 0;
+}
+
+static IO_t dshotGetMotorIO(unsigned index)
+{
+    UNUSED(index);
+    return IO_NONE;
+}
+
+static void dshotRequestTelemetry(unsigned index)
+{
+    UNUSED(index);
+}
+
+static const motorVTable_t dshotVTable = {
+    .postInit = motorPostInitNull,
+    .convertExternalToMotor = dshotConvertFromExternal,
+    .convertMotorToExternal = dshotConvertToExternal,
+    .enable = dshotEnable,
+    .disable = dshotDisable,
+    .isMotorEnabled = dshotIsMotorEnabled,
+    .decodeTelemetry = dshotDecodeTelemetry,
+    .write = dshotWrite,
+    .writeInt = dshotWriteInt,
+    .updateComplete = dshotUpdateComplete,
+    .shutdown = dshotDisable,
+    .isMotorIdle = dshotIsMotorIdle,
+    .getMotorIO = dshotGetMotorIO,
+    .requestTelemetry = dshotRequestTelemetry,
+};
+
+// Without the addresses of both message boxes Betaflight uses its null motor device
+bool dshotPwmDevInit(motorDevice_t *device, const motorDevConfig_t *motorConfig)
+{
+    UNUSED(motorConfig);
+
+    if (!F29_LINK_COMMAND_ADDRESS || !F29_LINK_STATUS_ADDRESS || device->count > AV32_IF_MOTORS) {
+        return false;
+    }
+
+    av32LinkInit((av32_if_cmd_box_t *)F29_LINK_COMMAND_ADDRESS, (const av32_if_status_box_t *)F29_LINK_STATUS_ADDRESS, getCycleCounter());
+    command.imu_temp_0c1 = AV32_IF_NO_TEMP;
+
+    // The telemetry is always there, and arming depends on it
+    useDshotTelemetry = true;
+    dshotMotorCount = device->count;
+    device->vTable = &dshotVTable;
+
+    return true;
+}
+
+#endif // USE_DSHOT

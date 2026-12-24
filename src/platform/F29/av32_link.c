@@ -1,0 +1,170 @@
+/*
+ * This file is part of Betaflight.
+ *
+ * Betaflight is free software. You can redistribute this software
+ * and/or modify this software under the terms of the GNU General
+ * Public License as published by the Free Software Foundation,
+ * either version 3 of the License, or (at your option) any later
+ * version.
+ *
+ * Betaflight is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+ *
+ * See the GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public
+ * License along with this software.
+ *
+ * If not, see <http://www.gnu.org/licenses/>.
+ */
+
+/*
+ * Exchange of messages with the motor control program on CPU1, see av32_if.h.
+ */
+
+#include <stddef.h>
+
+#include "platform.h"
+
+#include "av32_link.h"
+
+static av32_if_cmd_box_t *commandBox;
+static const av32_if_status_box_t *statusBox;
+static uint32_t epoch;
+static uint32_t sequence;
+static uint16_t pendingRequest;
+static uint16_t requestId;
+static uint32_t crcTable[256];
+
+static void crcInit(void)
+{
+    for (uint32_t i = 0; i < 256; i++) {
+        uint32_t crc = i;
+        for (int bit = 0; bit < 8; bit++) {
+            crc = (crc >> 1) ^ ((crc & 1) ? 0xEDB88320 : 0);
+        }
+        crcTable[i] = crc;
+    }
+}
+
+FAST_CODE static uint32_t crcUpdate(uint32_t crc, uint32_t word)
+{
+    for (int byte = 0; byte < 4; byte++) {
+        crc = (crc >> 8) ^ crcTable[(crc ^ word) & 0xff];
+        word >>= 8;
+    }
+    return crc;
+}
+
+// Both message types are whole numbers of 32-bit words and end with the checksum.
+// Copy and checksum are one loop, so the checksum covers exactly what was copied.
+FAST_CODE static uint32_t copyWithCrc(volatile uint32_t *to, const volatile uint32_t *from, size_t size)
+{
+    uint32_t crc = 0xFFFFFFFF;
+    for (size_t i = 0; i < size / sizeof(uint32_t); i++) {
+        const uint32_t word = from[i];
+        to[i] = word;
+        crc = crcUpdate(crc, word);
+    }
+    return ~crc;
+}
+
+void av32LinkInit(av32_if_cmd_box_t *command, const av32_if_status_box_t *status, uint32_t now)
+{
+    crcInit();
+
+    volatile av32_if_ident_t *ident = &command->ident;
+    const uint32_t previousEpoch = ident->magic == AV32_IF_MAGIC ? ident->epoch : now;
+
+    // No reader may trust the box while it changes
+    ident->magic = 0;
+    f29MemoryBarrierAt(&ident->magic);
+
+    epoch = previousEpoch + 1;
+    sequence = 0;
+    requestId = 0;
+    pendingRequest = AV32_IF_REQ_NONE;
+    commandBox = command;
+    statusBox = status;
+
+    av32_if_cmd_t stop = { .imu_temp_0c1 = AV32_IF_NO_TEMP };
+    av32LinkSend(&stop, now);
+
+    ident->version = AV32_IF_VERSION;
+    ident->release = 0;
+    ident->build = 0;
+    ident->epoch = epoch;
+    ident->state = AV32_IF_RUNNING;
+    ident->reserved[0] = 0;
+    ident->reserved[1] = 0;
+    f29MemoryBarrierAt(&ident->reserved[1]);
+    ident->magic = AV32_IF_MAGIC;
+    f29MemoryBarrierAt(&ident->magic);
+}
+
+bool av32LinkIsInitialised(void)
+{
+    return commandBox != NULL;
+}
+
+FAST_CODE void av32LinkSend(av32_if_cmd_t *command, uint32_t now)
+{
+    command->epoch = epoch;
+    command->seq = ++sequence;
+    command->time = now;
+    command->request = pendingRequest;
+    command->request_id = requestId;
+
+    const uint32_t next = (commandBox->current & 1) ^ 1;
+    volatile av32_if_cmd_t *slot = &commandBox->slot[next];
+    slot->crc = copyWithCrc((volatile uint32_t *)slot, (const uint32_t *)command, offsetof(av32_if_cmd_t, crc));
+
+    // The message must be in memory before the index points to it
+    f29MemoryBarrierAt(&slot->crc);
+    commandBox->current = next;
+    f29MemoryBarrierAt(&commandBox->current);
+}
+
+// The time wraps after 21 s at 200 MHz, so an old message would look new again. A
+// message that was too old once therefore stays too old. A status that is a little
+// newer than `now` is normal, because the caller reads the time first.
+FAST_CODE static bool isFresh(const av32_if_status_t *status, uint32_t now, uint32_t maxAge)
+{
+    static bool isExpired = false;
+    static uint32_t expiredSequence;
+
+    if (isExpired && status->seq == expiredSequence) {
+        return false;
+    }
+    isExpired = now - status->time + maxAge > 2 * maxAge;
+    expiredSequence = status->seq;
+
+    return !isExpired;
+}
+
+FAST_CODE bool av32LinkReceive(av32_if_status_t *status, uint32_t now, uint32_t maxAge)
+{
+    const volatile av32_if_ident_t *ident = &statusBox->ident;
+
+    if (ident->magic != AV32_IF_MAGIC || ident->version != AV32_IF_VERSION) {
+        return false;
+    }
+
+    // The writer can change the slot during the copy, so try once more
+    for (int attempt = 0; attempt < 2; attempt++) {
+        const volatile av32_if_status_t *slot = &statusBox->slot[statusBox->current & 1];
+        const uint32_t crc = copyWithCrc((uint32_t *)status, (const volatile uint32_t *)slot, offsetof(av32_if_status_t, crc));
+        if (crc == slot->crc) {
+            return status->epoch == ident->epoch && isFresh(status, now, maxAge);
+        }
+    }
+
+    return false;
+}
+
+void av32LinkRequest(uint16_t request)
+{
+    pendingRequest = request;
+    requestId++;
+}
