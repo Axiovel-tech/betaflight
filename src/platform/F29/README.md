@@ -1,0 +1,88 @@
+# TI F29H85x platform (CPU3)
+
+Betaflight runs on CPU3 of the F29H85x. Another program on CPU1 starts the device, owns the pins and
+drives the motors. This directory has no code of that program. Both sides share only `av32_if.h`.
+
+**State: this port builds and links. It has not run on hardware.**
+
+Document names: TRM = SPRUJ79C, datasheet = SPRSP93E, CPU guide = SPRUIY2A, errata = SPRZ569F.
+
+## Build
+
+1. Install the TI C29 compiler (tested: 2.2.2.LTS) from <https://www.ti.com/tool/C29-CGT>. TI's licence
+   must be accepted by the user, so there is no automatic install.
+2. `make f29_sdk` gets TI's F29H85x SDK as a submodule. Only its BSD-3-Clause driverlib is used.
+3. `make TARGET=F29H85X C29_CGT_PATH=<compiler directory>`
+
+A board uses the normal Betaflight method: `make CONFIG=<board> CONFIG_DIR=<directory>`. The target is not
+in the CI list, because the CI machines do not have the compiler.
+
+## Board configuration
+
+Set these in `config.h`, next to the usual Betaflight definitions:
+
+| Name | Meaning |
+|---|---|
+| `SYSTEM_HSE_MHZ` | Crystal that CPU1 uses for the PLL |
+| `F29_LINK_COMMAND_ADDRESS`, `F29_LINK_STATUS_ADDRESS` | Addresses of the two message boxes. Without them there is no motor output |
+| `F29_XINT1_PIN` to `F29_XINT5_PIN` | Pin that CPU1 connects to each external interrupt of CPU3 |
+| `F29_ADC_VBAT`, `F29_ADC_CURRENT`, `F29_ADC_RSSI`, `F29_ADC_EXTERNAL1` | `{ result base, conversion number }` of each input |
+| `F29_DMA_CONTROLLER` | RTDMA controller that CPU1 gives to CPU3: 1 or 2 (default) |
+| `F29_SPI_MAX_CLOCK_HZ` | Highest SPI clock, default 25 MHz |
+
+Pins: `PA0` is GPIO0, `PB0` is GPIO32, `PG31` is GPIO223. GPIO224 and above have no Betaflight name.
+`SPI1` is SPIA, `UART1` is UARTA, `I2C1` is I2CA, and so on.
+
+## What CPU1 must do before it starts CPU3
+
+- Set flash bank mode 2, the boot address `0x10401000` and the NMI vector `0x10401040` of CPU3.
+- Set the PLL, and enable the clocks of the peripherals that CPU3 uses. Give these peripherals to CPU3.
+- Set direction, multiplexer, pull-up, qualification and inversion of all pins. Let CPU3 write its outputs.
+- Connect the pins of the external interrupts with the input crossbar.
+- Give CPU3 one RTDMA controller, with access to CDA RAM and to the SPI ports.
+- Give LINK2 of CPU3 read, write and execute rights on CPA RAM, and read and write rights on CDA RAM.
+- Clear the data line buffer bits of CPU1 and CPU3 in `MEM_DLB_CONFIG`. With the buffer on, a CPU can read
+  old data from shared RAM (errata, MEMSS advisory).
+- Start the ADC conversions.
+- Reset CPU3 when a message has the request `AV32_IF_REQ_RESTART_FC`.
+
+The last 4 KB of CDA RAM (`0x2014F000`) are free for the message boxes. The linker puts nothing there.
+
+## Memory barrier
+
+The C29x has no fence instruction, and c29clang 2.2.2.LTS stops with an internal error on each fence
+built-in. `f29MemoryBarrierAt()` reads the last written word back in an `ATOMIC.MEM` section. There, reads
+go to the memory and not to a buffer (TRM 2.11.4.5). TI does not say in words that this completes earlier
+writes, so a test on hardware must confirm it.
+
+## Not implemented
+
+| Function | What happens |
+|---|---|
+| I2C | Stub. Each transfer fails, so the sensor is "not found" |
+| PWM, OneShot, Multishot, brushed motors | Stub. Betaflight uses its null motor device |
+| Pin configuration, unused pins, debug pins | Does nothing: CPU1 owns the pins |
+| Pin inversion of a UART | Does nothing: CPU1 owns the pins |
+| Single-wire UART | The port does not open |
+| Unique device ID | Reads as 0 |
+| Reset to the boot loader | Normal reset: CPU1 selects the boot mode |
+| UART DMA | UARTs use interrupts |
+| Watchdog | Off. Only `systemReset()` uses it |
+| `AV32_IF_STAND` flag, save and update requests | Never sent |
+| Settings in the internal flash | Not possible with TI's flash API: its licence is not compatible with the GPL. Settings need an external flash chip |
+| Timers, servos, LED strip, camera control, soft serial, PPM and PWM receivers, SPI receivers, transponder, 4-way interface, HC-SR04, RTC6705 | Compiled out in `target.h` |
+| USB | The device has none |
+
+## Safety behaviour
+
+- An NMI or an unexpected interrupt resets CPU3. The messages stop, and CPU1 then stops the motors.
+- `systemReset()` first asks CPU1. If nothing happens in 100 ms, the watchdog resets CPU3 only.
+- Betaflight does not arm until CPU1 reports that it is ready: before that, the motors have no telemetry.
+- The gyro temperature is sent as "unknown" if the gyro driver has no reading.
+
+## Licences
+
+- `av32_if.h`: MIT.
+- `start_f29h85x.S`: derived from TI's SDK, BSD-3-Clause; the notice is in the file.
+- driverlib (submodule): BSD-3-Clause.
+- The linker adds TI's C runtime library from the compiler installation. It is not in this repository.
