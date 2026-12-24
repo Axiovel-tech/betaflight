@@ -1,0 +1,596 @@
+#!/usr/bin/env python3
+"""Test of SITL with the motor driver of the real hardware (target SITL_MOTOR_LINK).
+
+SITL exchanges messages with a motor control program through two message boxes in a
+shared file, see src/platform/common/motor_link/av32_if.h. Here a small fake program
+takes the other side: it follows the arming handshake, lets the motors follow the
+commands, and can stop, restart or send damaged messages.
+
+The first part shows that Betaflight arms with a good motor side, and does not arm if
+the motor side is absent, has another version, is not ready, has stopped, has restarted
+or sends corrupt messages. Except for the motor side, all these runs are the same.
+
+The second part repeats one flight. All messages, UDP answers, OSD texts and blackbox
+logs must be identical, byte for byte. Half of the runs have a CPU load in the background.
+
+Turns: the motor side works between the UDP answer of SITL and the next state packet,
+SITL works between the state packet and its answer. The time in the messages is the
+timestamp of the state packets in units of 1/200 us.
+
+Usage:
+  sitl_motor_link_test.py --binary obj/main/betaflight_SITL_MOTOR_LINK.elf
+"""
+
+import argparse
+import hashlib
+import mmap
+import os
+import re
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import zlib
+
+from sitl_lockstep_test import (CONFIG, FDM_PORT, GYRO_RATE_HZ, PWM_PORT, PWM_RAW_PORT, CpuLoad, Script,
+                                answer, blackbox_rates, digest, open_socket)
+
+FILE_SIZE = 4096
+COMMAND_OFFSET = 0
+STATUS_OFFSET = 1024
+IDENT = struct.Struct("<8I")
+SLOTS_OFFSET = 40
+COMMAND = struct.Struct("<3I4H2I4HhHI")
+STATUS = struct.Struct("<3I2H2IHh6H" + "IHhh5H" * 4)
+STATUS_SIZE = STATUS.size + 4
+
+MAGIC = 0x32335641
+VERSION = 1
+MOTORS = 4
+TICKS_PER_S = 200_000_000
+FLAG_OUTPUT, FLAG_ARMED = 1, 2
+WAITING, WRONG_VERSION, DISARMED, READY, ARMED, FAULT = 0, 1, 3, 4, 5, 10
+WARN_HEAT, WARN_LAND = 0x08, 0x10
+VALUE_SCALE = 16
+MIN_THROTTLE = 48
+
+HANDSHAKE_TIME = TICKS_PER_S // 10          # good messages with zeros before "ready"
+COMMAND_TIMEOUT = TICKS_PER_S * 220 // 1000
+POLE_PAIRS = 7
+MAX_RPM = 30000
+
+MSP_STATUS = 101
+MSP_MOTOR_TELEMETRY = 139
+MSP_DISPLAYPORT = 182
+MSP_TCP_PORT = 5761
+OSD_TCP_PORT = 5762
+DSHOT_TELEM = 1 << 20       # ARMING_DISABLED_DSHOT_TELEM
+ARM_SWITCH = 1 << 29        # ARMING_DISABLED_ARM_SWITCH
+
+LINK_CONFIG = CONFIG.format(denom=1, debug_mode="MOTOR_POWER") + "serial UART2 131073 115200 57600 0 115200\n"
+ARM_S = 3.5         # Betaflight waits 3 s for the ESCs before it arms
+
+
+def check(condition, text):
+    if not condition:
+        raise AssertionError(text)
+
+
+class MotorSide:
+    """The other end of the link. It knows only the shared file and the time."""
+
+    def __init__(self, memory):
+        self.memory = memory
+        self.running = False
+        self.corrupt = False
+        self.fault = False
+        self.warnings = self.heat = self.limit_cause = 0
+        self.limit = 2047 * VALUE_SCALE
+        self.rpm = [0.0] * MOTORS
+        self.last_command = b""
+        self.last_status = b""
+
+    def start(self, epoch, version=VERSION):
+        self.epoch = epoch
+        self.sequence = 0
+        self.state = WAITING
+        self.fc_epoch = None
+        self.last_sequence = self.last_good = self.zero_since = None
+        self.new_challenge()
+        self.running = True
+        self.memory[STATUS_OFFSET:STATUS_OFFSET + IDENT.size] = IDENT.pack(MAGIC, version, 0, 0, epoch, 2, 0, 0)
+        self.version = version
+
+    def new_challenge(self):
+        self.challenge = zlib.crc32(struct.pack("<2I", self.epoch, self.sequence)) | 1
+        self.zero_since = None
+
+    def read_command(self):
+        magic, version, _, _, epoch, *_ = IDENT.unpack_from(self.memory, COMMAND_OFFSET)
+        if magic != MAGIC:
+            self.state = WAITING
+            return None
+        if version != self.version:
+            self.state = WRONG_VERSION
+            return None
+        current = struct.unpack_from("<I", self.memory, COMMAND_OFFSET + IDENT.size)[0] & 1
+        start = COMMAND_OFFSET + SLOTS_OFFSET + current * COMMAND.size
+        raw = self.memory[start:start + COMMAND.size]
+        fields = COMMAND.unpack(raw)
+        if zlib.crc32(raw[:-4]) != fields[-1] or fields[0] != epoch:
+            return None
+        self.last_command = raw
+        return fields
+
+    def follow(self, now):
+        command = self.read_command()
+        values = [0] * MOTORS
+        if command:
+            epoch, sequence, _, flags, _, _, _, _, token, *values = command[:13]
+            if epoch != self.fc_epoch:
+                # A start of Betaflight: an old "armed" must not start a motor
+                self.fc_epoch = epoch
+                self.new_challenge()
+                self.state = DISARMED
+            if sequence != self.last_sequence:
+                self.last_sequence = sequence
+                self.last_good = now
+            if token != self.challenge or flags & FLAG_ARMED or any(values):
+                self.zero_since = None
+            elif self.zero_since is None:
+                self.zero_since = now
+            if self.fault:
+                self.state = FAULT
+            elif self.state == ARMED and not flags & FLAG_ARMED:
+                self.state = DISARMED
+            elif self.state == READY and flags & FLAG_ARMED and token == self.challenge:
+                self.state = ARMED
+            elif self.state in (DISARMED, FAULT):
+                is_ready = self.zero_since is not None and now - self.zero_since >= HANDSHAKE_TIME
+                self.state = READY if is_ready else DISARMED
+        if self.last_good is not None and now - self.last_good > COMMAND_TIMEOUT and self.state in (READY, ARMED):
+            self.state = DISARMED
+            self.new_challenge()
+
+        for i, value in enumerate(values):
+            on = self.state == ARMED and value >= MIN_THROTTLE * VALUE_SCALE
+            target = MAX_RPM * value / (2047 * VALUE_SCALE) if on else 0.0
+            self.rpm[i] += (target - self.rpm[i]) / 200
+
+    def step(self, t):
+        if not self.running:
+            return
+        now = round(t * TICKS_PER_S)
+        self.follow(now)
+
+        self.sequence += 1
+        fields = [self.epoch, self.sequence, now & 0xFFFFFFFF, self.state, 0, self.challenge, self.last_sequence or 0,
+                  2480, 0, self.limit, self.limit_cause, 0, 0, self.heat, self.warnings]
+        for rpm in self.rpm:
+            erpm = rpm * POLE_PAIRS
+            turning = erpm > 700
+            # One rotation has six steps
+            fields += [round(TICKS_PER_S * 10 / erpm) if turning else 0, round(erpm / 100) if turning else 0,
+                       120, 415, 0, 0, 0, 0, 0]
+        raw = STATUS.pack(*fields)
+        raw += struct.pack("<I", zlib.crc32(raw))
+        self.last_status = raw
+        if self.corrupt:
+            damaged = bytearray(raw)
+            damaged[self.sequence % len(raw)] ^= 1 << self.sequence % 8
+            raw = bytes(damaged)
+
+        index = STATUS_OFFSET + IDENT.size
+        current = (struct.unpack_from("<I", self.memory, index)[0] & 1) ^ 1
+        start = STATUS_OFFSET + SLOTS_OFFSET + current * STATUS_SIZE
+        self.memory[start:start + STATUS_SIZE] = raw
+        struct.pack_into("<I", self.memory, index, current)
+
+
+class MspStream:
+    """The messages from one serial port of SITL."""
+
+    def __init__(self, port):
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        self.sock.setblocking(False)
+        self.buffer = b""
+        self.received = b""
+
+    def send(self, command):
+        self.sock.sendall(b"$M<" + bytes([0, command, command]))
+
+    def messages(self):
+        try:
+            while data := self.sock.recv(65536):
+                self.buffer += data
+                self.received += data
+        except BlockingIOError:
+            pass
+        while (start := self.buffer.find(b"$M>")) >= 0 and len(self.buffer) >= start + 6 + self.buffer[start + 3]:
+            size, command = self.buffer[start + 3:start + 5]
+            yield command, self.buffer[start + 5:start + 5 + size]
+            self.buffer = self.buffer[start + 6 + size:]
+
+
+class Simulation:
+    """SITL, the fake motor side and the clock. The craft does not move."""
+
+    def __init__(self, binary, workdir):
+        self.binary = binary
+        self.workdir = workdir
+        self.sitl = None
+        self.step = 0
+        self.arm_switch = False
+        self.throttle = 1000
+        self.script = None
+        self.record = hashlib.sha256()
+        self.osd = set()
+
+        with open(os.path.join(workdir, "config.txt"), "w") as f:
+            f.write(LINK_CONFIG)
+        config = subprocess.run([binary, "--config", "config.txt"], cwd=workdir, timeout=60, capture_output=True, text=True)
+        check(config.returncode == 0, "SITL does not accept the configuration:\n" + config.stdout[-1000:])
+
+        path = os.path.join(workdir, "motor_link")
+        with open(path, "w+b") as f:
+            f.truncate(FILE_SIZE)
+            self.memory = mmap.mmap(f.fileno(), FILE_SIZE)
+        self.side = MotorSide(self.memory)
+        self.pwm = open_socket(PWM_PORT)
+        self.raw = open_socket(PWM_RAW_PORT)
+        self.out = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+
+    def close(self):
+        self.stop_sitl()
+        for item in (self.pwm, self.raw, self.out, self.memory):
+            item.close()
+
+    @property
+    def t(self):
+        return self.step / GYRO_RATE_HZ
+
+    def state(self):
+        if self.script:
+            return self.script.packets[self.step][2]
+        return struct.pack("<18d", self.t, 0, 0, 0, 0, 0, -9.80665, 0.5 ** 0.5, 0, 0, -0.5 ** 0.5,
+                           0.5, 1, 0, 153, -27.5, 30, 101325)
+
+    def rc(self):
+        if self.script:
+            return self.script.packets[self.step][1]
+        arm = 2000 if self.arm_switch else 1000
+        return struct.pack("<d16H", self.t, 1500, 1500, self.throttle, 1500, arm, *[1000] * 11)
+
+    def start_sitl(self):
+        with open(os.path.join(self.workdir, "sitl.log"), "a") as log:
+            self.sitl = subprocess.Popen([self.binary, "--lockstep", "--motor-link", "motor_link"], cwd=self.workdir,
+                                         stdout=log, stderr=log)
+        # The first packet is lost if SITL does not listen yet
+        for _ in range(100):
+            self.out.sendto(self.state(), ("127.0.0.1", FDM_PORT))
+            if answer(self.pwm, 0.1):
+                break
+        else:
+            raise RuntimeError("SITL does not answer")
+        while answer(self.pwm, 0.5) or answer(self.raw, 0):
+            pass
+        self.msp = MspStream(MSP_TCP_PORT)
+        self.goggles = MspStream(OSD_TCP_PORT)
+
+    def stop_sitl(self):
+        if self.sitl:
+            self.sitl.kill()
+            self.sitl.wait()
+            self.msp.sock.close()
+            self.goggles.sock.close()
+            self.sitl = None
+
+    def advance(self):
+        self.step += 1
+        self.side.step(self.t)
+        if not self.sitl:
+            return
+        rc = self.rc() if self.step % (GYRO_RATE_HZ // 250) == 0 else None
+        if rc:
+            self.out.sendto(rc, ("127.0.0.1", FDM_PORT))
+        self.out.sendto(self.state(), ("127.0.0.1", FDM_PORT))
+        answers = [answer(self.raw, 10), answer(self.pwm, 10)]
+        if None in answers:
+            raise RuntimeError(f"no answer at t={self.t}")
+        for part in [self.memory[:]] + answers:
+            self.record.update(part)
+        for command, payload in self.goggles.messages():
+            if command == MSP_DISPLAYPORT and payload[0] == 3:
+                self.osd.add(payload[4:].decode("ascii", "replace").strip())
+
+    def run(self, seconds):
+        for _ in range(round(seconds * GYRO_RATE_HZ)):
+            self.advance()
+
+    def run_to(self, t):
+        self.run(t - self.t)
+
+    def command(self):
+        """The current message of Betaflight: (is armed, values, epoch, token)."""
+        current = struct.unpack_from("<I", self.memory, COMMAND_OFFSET + IDENT.size)[0] & 1
+        fields = COMMAND.unpack_from(self.memory, COMMAND_OFFSET + SLOTS_OFFSET + current * COMMAND.size)
+        return bool(fields[3] & FLAG_ARMED), fields[9:13], fields[0], fields[8]
+
+    def is_armed(self):
+        return self.command()[0]
+
+    def request(self, command):
+        self.msp.send(command)
+        for _ in range(GYRO_RATE_HZ // 2):
+            self.advance()
+            for received, payload in self.msp.messages():
+                if received == command:
+                    return payload
+        raise RuntimeError(f"no MSP reply to {command}")
+
+    def arming_disabled(self):
+        payload = self.request(MSP_STATUS)
+        return struct.unpack_from("<I", payload, 17 + payload[15])[0]
+
+    def motor_telemetry(self):
+        payload = self.request(MSP_MOTOR_TELEMETRY)
+        return [struct.unpack_from("<IHBHHH", payload, 1 + 13 * i) for i in range(payload[0])]
+
+    def expect_refusal(self, name):
+        """The motor side must be the only reason, and the arm switch must have no effect."""
+        check(self.arming_disabled() == DSHOT_TELEM, f"{name}: arming flags {self.arming_disabled():#x}")
+        self.arm_switch = True
+        self.throttle = 1000
+        for _ in range(round(0.5 * GYRO_RATE_HZ)):
+            self.advance()
+            armed, values, *_ = self.command()
+            check(not armed and not any(values), f"{name}: Betaflight armed")
+        check(self.arming_disabled() == DSHOT_TELEM | ARM_SWITCH, f"{name}: arming flags {self.arming_disabled():#x}")
+
+    def expect_arming(self, name):
+        """Switch off, wait for the handshake, switch on."""
+        self.arm_switch = False
+        self.throttle = 1000
+        self.run(0.3)
+        check(self.side.state == READY, f"{name}: the motor side is in state {self.side.state}")
+        check(self.arming_disabled() == 0, f"{name}: arming flags {self.arming_disabled():#x}")
+        self.arm_switch = True
+        self.run(0.1)
+        check(self.is_armed() and self.side.state == ARMED, f"{name}: Betaflight does not arm")
+
+
+def good(sim):
+    sim.side.start(1)
+    sim.start_sitl()
+    sim.run_to(ARM_S)
+    sim.expect_arming("good")
+    check(all(value >= MIN_THROTTLE * VALUE_SCALE for value in sim.command()[1]), "no idle throttle")
+
+    sim.throttle = 1500
+    sim.run(0.5)
+    for i, (rpm, invalid, celsius, volts, amperes, _) in enumerate(sim.motor_telemetry()):
+        check(sim.side.rpm[i] > 5000 and abs(rpm / sim.side.rpm[i] - 1) < 0.01,
+              f"motor {i}: {rpm} rpm, expected {sim.side.rpm[i]:.0f}")
+        check((invalid, celsius, volts, amperes) == (0, 41, 24, 1), f"motor {i}: telemetry {invalid, celsius, volts, amperes}")
+
+    sim.throttle = 1000
+    sim.arm_switch = False
+    sim.run(0.1)
+    check(not sim.is_armed() and not any(sim.command()[1]) and sim.side.state == DISARMED, "Betaflight does not disarm")
+
+
+def osd_warnings(sim):
+    sim.side.start(1)
+    sim.start_sitl()
+    sim.run_to(ARM_S)
+    sim.expect_arming("OSD warnings")
+    check(not any(re.search("HEAT|POWER|LAND", text) for text in sim.osd), f"warning without a reason: {sim.osd}")
+    for warnings, heat, limit, text in ((WARN_HEAT, 850, 2047, "HEAT 85%"), (WARN_HEAT, 1000, 1487, "POWER 72%"),
+                                        (WARN_LAND, 1000, 600, "HOT LAND NOW")):
+        sim.side.warnings, sim.side.heat, sim.side.limit = warnings, heat, limit * VALUE_SCALE
+        sim.side.limit_cause = 2 if limit < 2047 else 0
+        sim.osd.clear()
+        sim.run(2.5)
+        check(text in sim.osd, f"the OSD does not show {text!r}: {sorted(sim.osd)}")
+
+
+def absent(sim):
+    sim.start_sitl()
+    sim.run_to(ARM_S)
+    sim.expect_refusal("absent")
+    sim.side.start(1)
+    sim.expect_arming("absent, then started")
+
+
+def wrong_version(sim):
+    sim.side.start(1, VERSION + 1)
+    sim.start_sitl()
+    sim.run_to(ARM_S)
+    check(sim.side.state == WRONG_VERSION, "the motor side accepts the version")
+    sim.expect_refusal("wrong version")
+    sim.side.start(2)
+    sim.expect_arming("wrong version, then updated")
+
+
+def not_ready(sim):
+    sim.side.fault = True
+    sim.side.start(1)
+    sim.start_sitl()
+    sim.run_to(ARM_S)
+    sim.expect_refusal("not ready")
+    sim.side.fault = False
+    sim.expect_arming("not ready, then ready")
+
+
+def stopped(sim):
+    sim.side.start(1)
+    sim.start_sitl()
+    sim.run_to(ARM_S)
+    check(sim.side.state == READY, "the motor side is not ready")
+    sim.side.running = False
+    sim.run(0.01)
+    # The time of the messages wraps after 21.5 s. The old message must not look new then.
+    sim.expect_refusal("stopped")
+    sim.arm_switch = False
+    stopped_at = sim.t
+    while sim.t < stopped_at + 22:
+        sim.advance()
+        check(not sim.is_armed(), "stopped: Betaflight armed")
+        if sim.step % 80 == 0 and sim.t > stopped_at + 20.5:
+            check(sim.arming_disabled() & DSHOT_TELEM, "stopped: the old status looks new after the time wrapped")
+    sim.side.running = True
+    sim.expect_arming("stopped, then continued")
+
+
+def restarted(sim):
+    sim.side.start(1)
+    sim.start_sitl()
+    sim.run_to(ARM_S)
+    old_token = sim.command()[3]
+    check(sim.side.state == READY and old_token == sim.side.challenge, "the motor side is not ready")
+    sim.side.start(2)
+    sim.arm_switch = True
+    for _ in range(round(0.5 * GYRO_RATE_HZ)):
+        sim.advance()
+        check(sim.side.state != ARMED, "restarted: the motor side armed")
+        # One gyro loop is needed to see the restart
+        if sim.t > ARM_S + 0.001:
+            check(not sim.is_armed(), "restarted: Betaflight armed")
+    check(sim.command()[3] == sim.side.challenge != old_token, "restarted: old token")
+    sim.expect_arming("restarted")
+
+
+def corrupt(sim):
+    sim.side.corrupt = True
+    sim.side.start(1)
+    sim.start_sitl()
+    sim.run_to(ARM_S)
+    sim.expect_refusal("corrupt")
+    sim.side.corrupt = False
+    sim.expect_arming("corrupt, then good")
+
+
+def lost_in_flight(sim):
+    """The commands go on, because the motor side needs them after a restart. But a new arming needs a new handshake."""
+    sim.side.start(1)
+    sim.start_sitl()
+    sim.run_to(ARM_S)
+    sim.expect_arming("lost in flight")
+    sim.throttle = 1500
+    sim.run(0.2)
+    for fault in ("stopped", "corrupt", "restarted"):
+        sim.side.running = fault != "stopped"
+        sim.side.corrupt = fault == "corrupt"
+        if fault == "restarted":
+            sim.side.start(7)
+        sim.run(0.3)
+        armed, values, _, token = sim.command()
+        check(armed and all(value > MIN_THROTTLE * VALUE_SCALE for value in values), f"{fault} in flight: no commands")
+    check(token == sim.side.challenge and sim.side.state == DISARMED, "an armed flag without a handshake started the motors")
+    sim.arm_switch = False
+    sim.throttle = 1000
+    sim.side.corrupt = True
+    sim.run(0.1)
+    sim.expect_refusal("after a loss in flight")
+    sim.side.corrupt = False
+    sim.expect_arming("after a loss in flight")
+
+
+def sitl_restarted(sim):
+    sim.side.start(1)
+    sim.start_sitl()
+    sim.run_to(ARM_S)
+    sim.expect_arming("SITL restarted")
+    _, _, old_epoch, old_token = sim.command()
+    sim.stop_sitl()
+    # Its last message still says "armed"
+    sim.run(0.3)
+    check(sim.side.state != ARMED and sim.side.challenge != old_token, "the motor side does not notice the silence")
+
+    start = sim.t
+    sim.start_sitl()
+    while sim.t < start + ARM_S:
+        sim.advance()
+        check(sim.side.state != ARMED and not sim.is_armed(), "armed after a restart with the arm switch on")
+    check(sim.command()[2] != old_epoch, "SITL has the same epoch after a restart")
+    sim.expect_arming("SITL restarted")
+
+
+SCENARIOS = (good, osd_warnings, absent, wrong_version, not_ready, stopped, restarted, corrupt, lost_in_flight, sitl_restarted)
+
+
+def play(binary, scenario):
+    with tempfile.TemporaryDirectory(prefix="sitl_motor_link_") as workdir:
+        sim = Simulation(binary, workdir)
+        try:
+            scenario(sim)
+        except Exception:
+            with open(os.path.join(workdir, "sitl.log")) as f:
+                print(f.read()[-1500:])
+            raise
+        finally:
+            sim.close()
+        return sim
+
+
+def repeat(binary, runs, duration_s, load):
+    """The flight of the lockstep test, with events on the motor side."""
+    script = Script(GYRO_RATE_HZ, duration_s, ARM_S)
+    results = []
+
+    def flight(sim):
+        sim.script = script
+        sim.side.start(1)
+        sim.start_sitl()
+        armed = 0
+        while sim.step < script.steps - 1:
+            t = sim.t
+            sim.side.corrupt = 4.5 <= t < 4.55
+            sim.side.warnings, sim.side.heat = (WARN_HEAT, 850) if t >= 5.0 else (0, 0)
+            sim.side.running = not 5.5 <= t < 5.51
+            sim.advance()
+            armed += sim.side.state == ARMED
+        check(armed > GYRO_RATE_HZ, "the script did not fly")
+        check("HEAT 85%" in sim.osd, "no OSD warning")
+        sim.osd_bytes = sim.goggles.received
+        logs = [name for name in os.listdir(sim.workdir) if name.endswith(".BFL")]
+        check(len(logs) == 1, f"expected one blackbox log, found {logs}")
+        with open(os.path.join(sim.workdir, logs[0]), "rb") as f:
+            sim.blackbox = f.read()
+        check(b"End of log" in sim.blackbox and b"eRPM[0]" in sim.blackbox, "the blackbox log is not complete")
+
+    for i in range(runs):
+        loaded = load > 0 and i % 2 == 1
+        with CpuLoad(load if loaded else 0):
+            sim = play(binary, flight)
+        results.append((sim.record.hexdigest()[:16], digest(sim.osd_bytes), digest(sim.blackbox)))
+        print(f"run {i + 1:2}{' with load' if loaded else '          '}  messages {results[-1][0]}  OSD {results[-1][1]}"
+              f"  blackbox {results[-1][2]}  PID {blackbox_rates(sim.blackbox)[0]:.1f} Hz", flush=True)
+    check(len(set(results)) == 1, f"{len(set(results))} different results in {runs} runs")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--binary", required=True)
+    parser.add_argument("--runs", type=int, default=6, help="runs of the repeated flight")
+    parser.add_argument("--duration", type=float, default=7.5, help="simulated seconds of the repeated flight")
+    parser.add_argument("--load", type=int, default=os.cpu_count(), help="load processes in every second run")
+    parser.add_argument("--only", help="run only this scenario")
+    args = parser.parse_args()
+    binary = os.path.abspath(args.binary)
+
+    try:
+        for scenario in SCENARIOS:
+            if args.only in (None, scenario.__name__):
+                play(binary, scenario)
+                print(f"PASS: {scenario.__name__.replace('_', ' ')}", flush=True)
+        if args.runs and not args.only:
+            repeat(binary, args.runs, args.duration, args.load)
+            print(f"PASS: {args.runs} runs are identical")
+    except AssertionError as error:
+        sys.exit(f"FAIL: {error}")
+
+
+if __name__ == "__main__":
+    main()

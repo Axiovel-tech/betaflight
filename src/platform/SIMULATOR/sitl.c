@@ -49,6 +49,7 @@
 #include "drivers/timer.h"
 #include "timer_def.h"
 
+#include "drivers/accgyro/accgyro.h"
 #include "drivers/accgyro/accgyro_virtual.h"
 #include "drivers/barometer/barometer_virtual.h"
 #include "drivers/compass/compass_virtual.h"
@@ -84,6 +85,10 @@
 #include "sitl_attitude.h"
 #include "sitl_gyro.h"
 #include "sitl_rate.h"
+
+#if ENABLE_SITL_MOTOR_LINK
+#include "platform/motor_link.h"
+#endif
 
 // ENABLE_GAZEBO_BRIDGE selects the Gazebo-specific packet handling below
 // (pressure derived from altitude, attitude quaternion conjugation). target.h
@@ -127,6 +132,18 @@ static bool lockstepRcPending = false;  // rcPkt applies with the next state pac
 static char simulator_ip[32] = "127.0.0.1";
 
 static const char *configFilePath = NULL;
+
+#if ENABLE_SITL_MOTOR_LINK
+#define SIMULATED_GYRO_CELSIUS  25
+
+static const char *motorLinkFile = NULL;
+static int64_t motorLinkOffsetUs = 0;   // virtual time minus simulator time
+
+uint32_t motorLinkTicks(void)
+{
+    return (lockstepTimeUs - motorLinkOffsetUs) * 200;
+}
+#endif
 
 // GPX track logging for post-flight visualisation (enabled with --gpx)
 static FILE *gpxTrackFile = NULL;
@@ -237,6 +254,9 @@ int targetParseArgs(int argc, char * argv[])
 #endif
             printf("  --gpx              Write GPS track to sitl_track.gpx\n");
             printf("  --lockstep         Run on the clock of the simulator (or set SITL_LOCKSTEP=1)\n");
+#if ENABLE_SITL_MOTOR_LINK
+            printf("  --motor-link <file>  Message boxes of the motor control program (needs --lockstep)\n");
+#endif
             printf("  --help, -h         Show this help message\n");
             exit(0);
 #ifdef CONFIG_IN_FILE
@@ -250,6 +270,10 @@ int targetParseArgs(int argc, char * argv[])
             gpxEnabled = true;
         } else if (strcmp(argv[i], "--lockstep") == 0) {
             lockstepEnabled = true;
+#if ENABLE_SITL_MOTOR_LINK
+        } else if (strcmp(argv[i], "--motor-link") == 0 && i + 1 < argc) {
+            motorLinkFile = argv[++i];
+#endif
         } else {
             fprintf(stderr, "[SITL] Unknown argument: %s (use --help for usage)\n", argv[i]);
             exit(1);
@@ -265,6 +289,19 @@ int targetParseArgs(int argc, char * argv[])
         }
         fclose(fp);
         printf("[SITL] Config file: %s (will load, save to EEPROM, and exit)\n", configFilePath);
+    }
+#endif
+
+#if ENABLE_SITL_MOTOR_LINK
+    // The two processes have a common time only in lockstep
+    if (!configFilePath) {
+        if (!motorLinkFile || !lockstepEnabled) {
+            fprintf(stderr, "[SITL] This build needs --lockstep and --motor-link <file>\n");
+            exit(1);
+        }
+        if (!motorLinkMapFile(motorLinkFile)) {
+            exit(1);
+        }
     }
 #endif
 
@@ -337,6 +374,11 @@ static void updateState(const fdm_packet* pkt)
     y = constrain(gyroPitch * GYRO_SCALE * RAD2DEG, -32767, 32767);
     z = constrain(gyroYaw   * GYRO_SCALE * RAD2DEG, -32767, 32767);
     virtualGyroSet(virtualGyroDev, x, y, z);
+#if ENABLE_SITL_MOTOR_LINK
+    // The motor control program expects the gyro temperature, with a count of the samples
+    virtualGyroDev->temperature = SIMULATED_GYRO_CELSIUS;
+    virtualGyroDev->detectedEXTI++;
+#endif
 #if ENABLE_GAZEBO_BRIDGE
     // Gazebo plugin doesn't fill pkt->pressure; derive from altitude using the
     // standard atmosphere model: P = 101325 * (1 - 2.25577e-5 * h)^5.25588
@@ -571,6 +613,9 @@ static void lockstepReceiveState(void)
             const timeDelta_t periodUs = gyroTask->attribute->desiredPeriodUs;
             const timeDelta_t elapsedUs = cmpTimeUs(micros(), gyroTask->lastExecutedAtUs) % periodUs;
             offsetUs = lockstepTimeUs + periodUs - elapsedUs - simTimeUs;
+#if ENABLE_SITL_MOTOR_LINK
+            motorLinkOffsetUs = offsetUs;
+#endif
             printf("[SITL] lockstep: simulator time %.6fs is t=%.6fs\n",
                 fdmPkt.timestamp, (simTimeUs + offsetUs) * 1e-6);
             fdm_received = true;

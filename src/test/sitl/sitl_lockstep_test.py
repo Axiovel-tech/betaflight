@@ -45,7 +45,7 @@ RC_PORT = 9004
 
 RC_INTERVAL_S = 0.004
 ARM_S = 2.0
-FLY_S = 2.5
+FLY_AFTER_ARM_S = 0.5
 LAND_TIME_S = 0.5       # throttle low, then disarm, at the end of the script
 GRAVITY = 9.80665
 LEVEL_NORTH_QUAT = (math.sqrt(0.5), 0.0, 0.0, -math.sqrt(0.5))
@@ -68,7 +68,9 @@ aux 0 0 0 1700 2100 0 0
 class Script:
     """The vehicle states and RC packets as a function of the step number only."""
 
-    def __init__(self, rate_hz, duration_s):
+    def __init__(self, rate_hz, duration_s, arm_s=ARM_S):
+        self.arm_s = arm_s
+        self.fly_s = arm_s + FLY_AFTER_ARM_S
         rng = random.Random(1)
         self.packets = []
         self.steps = round(rate_hz * duration_s)
@@ -78,9 +80,8 @@ class Script:
             rc = self.rc(t, duration_s) if step % rc_every == 0 else None
             self.packets.append((t, rc, self.state(t, duration_s, rng)))
 
-    @staticmethod
-    def flying(t, duration_s):
-        return FLY_S <= t < duration_s - 2 * LAND_TIME_S
+    def flying(self, t, duration_s):
+        return self.fly_s <= t < duration_s - 2 * LAND_TIME_S
 
     def rc(self, t, duration_s):
         sticks = [1500, 1500, 1000, 1500]
@@ -89,7 +90,7 @@ class Script:
                       1500 + round(120 * math.sin(2 * math.pi * 0.7 * t)),
                       1400 + round(200 * math.sin(2 * math.pi * 0.5 * t)),
                       1500 + round(100 * math.sin(2 * math.pi * 0.4 * t))]
-        arm = 2000 if ARM_S <= t < duration_s - LAND_TIME_S else 1000
+        arm = 2000 if self.arm_s <= t < duration_s - LAND_TIME_S else 1000
         return struct.pack("<d16H", t, *sticks, arm, *[1000] * 11)
 
     def state(self, t, duration_s, rng):
@@ -100,7 +101,7 @@ class Script:
             rates = [a * math.sin(2 * math.pi * f * t) + rng.gauss(0.0, 0.05)
                      for a, f in ((1.0, 1.1), (0.8, 1.3), (0.5, 0.6))]
             accel = [a + rng.gauss(0.0, 0.5) for a in accel]
-            altitude += t - FLY_S
+            altitude += t - self.fly_s
         return struct.pack("<18d", t, *rates, *accel, *LEVEL_NORTH_QUAT,
                            0.5, 1.0, 0.0,               # velocity, ENU
                            153.0, -27.5, altitude,      # position: lon, lat, alt
