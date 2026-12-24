@@ -33,7 +33,10 @@ bool av32LinkIsInitialised(void);
 // Fills in epoch, sequence number, time and checksum, and sends the message
 void av32LinkSend(av32_if_cmd_t *command, uint32_t now);
 
-// Returns true if the versions agree and `status` holds a message younger than maxAge
+// Returns true if the versions agree and there is a good message younger than maxAge.
+// Without such a message `status` does not change.
+// The sequence number can go back by one: if the writer overtakes the reader, the reader
+// sees a message just before it becomes the current one.
 bool av32LinkReceive(av32_if_status_t *status, uint32_t now, uint32_t maxAge);
 
 // Asks the other CPU for an action. The next message carries the request.

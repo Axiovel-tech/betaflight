@@ -1180,6 +1180,14 @@ um32_adc_unittest_INCLUDE_DIRS := \
         $(TEST_DIR)/um32_adc \
         ../platform/common/stm32
 
+f29_link_unittest_SRC := \
+            $(TEST_DIR)/f29_link_test.c
+
+f29_link_unittest_INCLUDE_DIRS := \
+            $(TEST_DIR)/f29 \
+            ../platform/F29 \
+            ../platform/F29/include
+
 pwl_unittest_SRC := \
 		$(USER_DIR)/common/pwl.c
 

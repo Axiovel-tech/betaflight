@@ -35,6 +35,8 @@ static uint32_t epoch;
 static uint32_t sequence;
 static uint16_t pendingRequest;
 static uint16_t requestId;
+static bool statusExpired;
+static uint32_t expiredSequence;
 static uint32_t crcTable[256];
 
 static void crcInit(void)
@@ -85,6 +87,7 @@ void av32LinkInit(av32_if_cmd_box_t *command, const av32_if_status_box_t *status
     sequence = 0;
     requestId = 0;
     pendingRequest = AV32_IF_REQ_NONE;
+    statusExpired = false;
     commandBox = command;
     statusBox = status;
 
@@ -131,16 +134,13 @@ FAST_CODE void av32LinkSend(av32_if_cmd_t *command, uint32_t now)
 // newer than `now` is normal, because the caller reads the time first.
 FAST_CODE static bool isFresh(const av32_if_status_t *status, uint32_t now, uint32_t maxAge)
 {
-    static bool isExpired = false;
-    static uint32_t expiredSequence;
-
-    if (isExpired && status->seq == expiredSequence) {
+    if (statusExpired && status->seq == expiredSequence) {
         return false;
     }
-    isExpired = now - status->time + maxAge > 2 * maxAge;
+    statusExpired = now - status->time + maxAge > 2 * maxAge;
     expiredSequence = status->seq;
 
-    return !isExpired;
+    return !statusExpired;
 }
 
 FAST_CODE bool av32LinkReceive(av32_if_status_t *status, uint32_t now, uint32_t maxAge)
@@ -154,9 +154,14 @@ FAST_CODE bool av32LinkReceive(av32_if_status_t *status, uint32_t now, uint32_t 
     // The writer can change the slot during the copy, so try once more
     for (int attempt = 0; attempt < 2; attempt++) {
         const volatile av32_if_status_t *slot = &statusBox->slot[statusBox->current & 1];
-        const uint32_t crc = copyWithCrc((uint32_t *)status, (const volatile uint32_t *)slot, offsetof(av32_if_status_t, crc));
-        if (crc == slot->crc) {
-            return status->epoch == ident->epoch && isFresh(status, now, maxAge);
+        av32_if_status_t copy;
+        copy.crc = copyWithCrc((uint32_t *)&copy, (const volatile uint32_t *)slot, offsetof(av32_if_status_t, crc));
+        if (copy.crc == slot->crc) {
+            if (copy.epoch != ident->epoch || !isFresh(&copy, now, maxAge)) {
+                return false;
+            }
+            *status = copy;
+            return true;
         }
     }
 
