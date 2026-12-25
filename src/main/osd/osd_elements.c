@@ -145,6 +145,7 @@
 
 #include "drivers/display.h"
 #include "drivers/dshot.h"
+#include "drivers/motor_link.h"
 #include "drivers/osd_symbols.h"
 #include "drivers/time.h"
 #include "drivers/vtx_common.h"
@@ -2047,6 +2048,13 @@ static void osdElementAuxValue(osdElementParms_t *element)
 
 static void osdElementWarnings(osdElementParms_t *element)
 {
+#ifdef USE_MOTOR_LINK
+    // This element is always active, see osdAddActiveElement()
+    if (!VISIBLE(osdElementConfig()->item_pos[OSD_WARNINGS]) && !motorLinkIsTestStand()) {
+        return;
+    }
+#endif
+
     bool elementBlinking = false;
     renderOsdWarning(element->buff, &elementBlinking, &element->attr);
     if (elementBlinking) {
@@ -2411,7 +2419,11 @@ const osdElementDrawFn osdElementBackgroundFunction[OSD_ITEM_COUNT] = {
 
 static void osdAddActiveElement(osd_items_e element)
 {
-    if (VISIBLE(osdElementConfig()->item_pos[element])) {
+    bool isActive = VISIBLE(osdElementConfig()->item_pos[element]);
+#ifdef USE_MOTOR_LINK
+    isActive = isActive || element == OSD_WARNINGS;     // no setting hides the test stand warning
+#endif
+    if (isActive) {
         activeOsdElementArray[activeOsdElementCount++] = element;
     }
 }

@@ -39,6 +39,7 @@
 #include "build/debug.h"
 
 #include "common/maths.h"
+#include "common/printf.h"
 #include "common/utils.h"
 
 #include "config/feature.h"
@@ -47,6 +48,7 @@
 #include "drivers/dshot_command.h"
 #include "drivers/motor.h"
 #include "drivers/motor_impl.h"
+#include "drivers/motor_link.h"
 #include "drivers/system.h"
 #include "drivers/time.h"
 
@@ -70,6 +72,7 @@
 #define VALUE_SCALE                 16          // interface unit: 1/16 DShot step
 #define STATUS_MAX_AGE_US           2000
 #define TEMPERATURE_INTERVAL_US     100000
+#define REQUEST_TIMEOUT_US          1000000
 #define DIRECTION_CHANGE_US         10000       // motors off, so that the other side takes over the new direction
 
 // Largest rotation period of the telemetry format: 9 bits shifted by 7
@@ -94,6 +97,12 @@ static uint32_t temperatureUpdatedAtUs;
 static uint32_t temperatureSampleCount;
 static bool outputEnabled;
 static bool statusValid;
+static bool isTestStand;        // only here, so a restart ends it
+
+static enum { REQUEST_NONE, REQUEST_WAITING, REQUEST_DONE, REQUEST_NO_ANSWER } requestState;
+static motorLinkRequest_e requestKind;
+static uint16_t requestNumber;
+static uint32_t requestedAtUs;
 
 static void saveSettings(dispatchEntry_t *self)
 {
@@ -101,6 +110,7 @@ static void saveSettings(dispatchEntry_t *self)
 
     if (!ARMING_FLAG(ARMED)) {
         writeEEPROM();
+        motorLinkRequest(MOTOR_LINK_SAVE);
     }
 }
 
@@ -199,6 +209,46 @@ static void dshotWriteInt(uint8_t index, uint16_t value)
     dshotWrite(index, value);
 }
 
+bool motorLinkRequest(motorLinkRequest_e request)
+{
+    if (!av32LinkIsInitialised() || ARMING_FLAG(ARMED)) {
+        return false;
+    }
+    requestKind = request;
+    requestNumber = av32LinkRequest(request == MOTOR_LINK_SAVE ? AV32_IF_REQ_SAVE : AV32_IF_REQ_RESTART_FC);
+    requestedAtUs = micros();
+    requestState = REQUEST_WAITING;
+    return true;
+}
+
+// A request stays in the messages only until there is an answer. The other side could
+// restart later, even in flight, and must not find an old "restart" then.
+FAST_CODE static void updateRequest(void)
+{
+    if (requestState != REQUEST_WAITING) {
+        return;
+    }
+    const bool isDone = statusValid && status.request_done == requestNumber;
+    if (isDone || ARMING_FLAG(ARMED) || cmpTimeUs(micros(), requestedAtUs) > REQUEST_TIMEOUT_US) {
+        requestState = isDone ? REQUEST_DONE : REQUEST_NO_ANSWER;
+        av32LinkRequest(AV32_IF_REQ_NONE);
+    }
+}
+
+bool motorLinkSetTestStand(bool enable)
+{
+    if (ARMING_FLAG(ARMED)) {
+        return false;
+    }
+    isTestStand = enable;
+    return true;
+}
+
+bool motorLinkIsTestStand(void)
+{
+    return isTestStand;
+}
+
 static bool isMotorControlReady(void)
 {
     return statusValid
@@ -271,10 +321,12 @@ FAST_CODE static void dshotUpdateComplete(void)
 
     command.flags = (outputEnabled ? AV32_IF_OUTPUT : 0)
         | (ARMING_FLAG(ARMED) ? AV32_IF_ARMED : 0)
-        | (featureIsEnabled(FEATURE_3D) ? AV32_IF_3D : 0);
+        | (featureIsEnabled(FEATURE_3D) ? AV32_IF_3D : 0)
+        | (isTestStand ? AV32_IF_STAND : 0);
     updateTestState();
     updateDirection();
     updateTemperature();
+    updateRequest();
 
     // An armed craft keeps the old answer. After a failsafe or a restart the other side
     // has a new challenge, and only a new arming by the pilot may start the motors.
@@ -392,6 +444,113 @@ FAST_CODE static bool dshotDecodeTelemetry(void)
     return true;
 }
 
+const char *motorLinkGetNotReadyReason(void)
+{
+    av32_if_ident_t ident;
+
+    if (!av32LinkIsInitialised() || isMotorControlReady()) {
+        return NULL;
+    }
+    if (!av32LinkGetIdent(&ident)) {
+        return "NO ESC FW";
+    }
+    if (ident.version != AV32_IF_VERSION) {
+        return ident.version < AV32_IF_VERSION ? "ESC FW OLD" : "FC FW OLD";
+    }
+    if (!statusValid) {
+        return "NO ESC LINK";
+    }
+    switch (status.state) {
+    case AV32_IF_ST_NO_APP:
+        return "NO ESC FW";
+    case AV32_IF_ST_UPDATING:
+        return "ESC UPDATE";
+    case AV32_IF_ST_RESTARTING:
+        return "ESC RESTART";
+    }
+    if (status.faults & AV32_IF_FAULT_SELFTEST) {
+        return "ESC SELFTEST";
+    }
+    if (status.faults & AV32_IF_FAULT_DRIVERS) {
+        return "ESC DRIVER";
+    }
+    // A development build on the other side works with each release
+    if (ident.release && (status.faults & AV32_IF_FAULT_RELEASE)) {
+        return "ESC RELEASE";
+    }
+    if (featureIsEnabled(FEATURE_3D)) {
+        return "ESC NO 3D";
+    }
+    return "ESC WAITING";
+}
+
+static const char *getStateText(void)
+{
+    const char *reason = motorLinkGetNotReadyReason();
+    if (reason) {
+        return reason;
+    }
+    return status.state == AV32_IF_ST_ARMED ? "ARMED" : status.state == AV32_IF_ST_TEST ? "MOTOR TEST" : "READY";
+}
+
+static void printIdent(char *text, const char *name, const volatile av32_if_ident_t *ident)
+{
+    tfp_sprintf(text, "%s: interface %d, release %d, build %08x", name, (int)ident->version, (int)ident->release, (unsigned)ident->build);
+}
+
+bool motorLinkGetText(unsigned line, char text[MOTOR_LINK_TEXT_LENGTH])
+{
+    static const char * const requestNames[] = { "save", "restart" };
+    static const char * const answers[] = { "none", "waiting", "done", "no answer" };
+
+    if (!av32LinkIsInitialised()) {
+        tfp_sprintf(text, "Not configured");
+        return line == 0;
+    }
+
+    av32_if_ident_t ident;
+    switch (line) {
+    case 0:
+        printIdent(text, "FC", &motorLinkCommandBox()->ident);
+        return true;
+    case 1:
+        if (av32LinkGetIdent(&ident)) {
+            printIdent(text, "ESC", &ident);
+        } else {
+            tfp_sprintf(text, "ESC: no program");
+        }
+        return true;
+    case 2:
+        tfp_sprintf(text, "State: %s", getStateText());
+        return true;
+    case 3:
+        if (statusValid) {
+            tfp_sprintf(text, "Faults: 0x%04x, warnings: 0x%04x, ESC restarts: %d", status.faults, status.warnings, status.restarts);
+        } else {
+            tfp_sprintf(text, "Faults: unknown");
+        }
+        return true;
+    case 4:
+        tfp_sprintf(text, "Test stand: %s", isTestStand ? "ON" : "OFF");
+        return true;
+    case 5:
+        tfp_sprintf(text, "Last request: %s%s%s", requestState ? requestNames[requestKind] : "", requestState ? ", " : "", answers[requestState]);
+        return true;
+    default:
+        return false;
+    }
+}
+
+void motorLinkGetVersion(char text[MOTOR_LINK_TEXT_LENGTH])
+{
+    av32_if_ident_t ident;
+    if (av32LinkGetIdent(&ident)) {
+        tfp_sprintf(text, "%d.%d %08x", (int)ident.version, (int)ident.release, (unsigned)ident.build);
+    } else {
+        tfp_sprintf(text, "NONE");
+    }
+}
+
 static bool dshotIsMotorIdle(unsigned index)
 {
     return index >= dshotMotorCount || command.value[index] == 0;
@@ -439,6 +598,8 @@ bool dshotPwmDevInit(motorDevice_t *device, const motorDevConfig_t *motorConfig)
 
     av32LinkInit(commandBox, statusBox, motorLinkTicks());
     command.imu_temp_0c1 = AV32_IF_NO_TEMP;
+    requestState = REQUEST_NONE;
+    isTestStand = false;
 
     // The telemetry is always there, and arming depends on it. The setting must agree:
     // initDshotTelemetry() reads it, and without it the rpm stays 0.

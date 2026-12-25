@@ -26,6 +26,7 @@ Set these in `config.h`, next to the usual Betaflight definitions:
 |---|---|
 | `SYSTEM_HSE_MHZ` | Crystal that CPU1 uses for the PLL |
 | `F29_LINK_COMMAND_ADDRESS`, `F29_LINK_STATUS_ADDRESS` | Addresses of the two message boxes. Without them there is no motor output |
+| `MOTOR_LINK_RELEASE` | Number of the tested pair of programs, default 0 (development build). A motor side with a release number arms only with the same number |
 | `F29_XINT1_PIN` to `F29_XINT5_PIN` | Pin that CPU1 connects to each external interrupt of CPU3 |
 | `F29_ADC_VBAT`, `F29_ADC_CURRENT`, `F29_ADC_RSSI`, `F29_ADC_EXTERNAL1` | `{ result base, conversion number }` of each input |
 | `F29_DMA_CONTROLLER` | RTDMA controller that CPU1 gives to CPU3: 1 or 2 (default) |
@@ -112,25 +113,62 @@ answer and the next state packet, and must be silent while SITL starts. The moto
 `src/test/sitl/sitl_motor_link_test.py` has a small motor side as an example. Arm at 3.5 s or later: with DShot,
 Betaflight does not arm in the first 3 s, and an arm switch that is on too early blocks arming.
 
+## Versions, requests and the reason why it does not arm
+
+The CLI command `motor_link` shows the interface version, release number and commit of both programs, the state and
+the faults of the motor side, and the last request. The OSD menu has the version of the motor side in "FC&FIRMWARE":
+interface, release, commit.
+
+- `motor_link save` asks the motor side to save its settings. The DShot command "save" of the Configurator does the
+  same. `motor_link restart` asks for a restart of Betaflight, as each normal restart does.
+- A request is possible only while the craft is disarmed. It leaves the messages after the answer or after 1 s, so
+  that a motor side that restarts later does not find an old one. The CLI then shows "no answer".
+
+While the motor side is not ready, the OSD and the CLI command `status` show the reason in the place of
+`DSHOT_TELEM`:
+
+| Text | Meaning |
+|---|---|
+| `NO ESC FW` | No motor control program |
+| `ESC FW OLD`, `FC FW OLD` | The interface versions differ. This program is the older one |
+| `NO ESC LINK` | No good message for 2 ms |
+| `ESC UPDATE`, `ESC RESTART` | It is being updated, or it restarts |
+| `ESC SELFTEST` | Its test at the start failed |
+| `ESC DRIVER` | A gate driver reports a fault |
+| `ESC RELEASE` | The programs are not a tested pair |
+| `ESC NO 3D` | The feature 3D is on |
+| `ESC WAITING` | Not ready for another reason, for example the first 100 ms after a start |
+
+## Test stand
+
+"TEST STAND" in the OSD menu "FC&FIRMWARE" sends `AV32_IF_STAND`. The motor side reads it when the craft arms, and then
+uses the limits for a test stand, which can stop the motors. **Never fly with it.**
+
+- It is never saved. Each restart ends it. It does not change while the craft is armed.
+- It is only in the menu, because Betaflight does not arm between a use of the CLI and the next restart.
+- The OSD shows `TEST STAND` all the time, in turns with other warnings. This does not depend on the warning settings
+  or on the visibility of the warnings element. `status` and `motor_link` show it too.
+
 ## Not implemented
 
-| Function | What happens |
-|---|---|
-| I2C | Stub. Each transfer fails, so the sensor is "not found" |
-| PWM, OneShot, Multishot, brushed motors | Stub. Betaflight uses its null motor device |
-| Pin configuration, unused pins, debug pins | Only the direction of outputs is written: CPU1 owns the pins |
-| Pin inversion of a UART | Does nothing: CPU1 owns the pins |
-| Single-wire UART | The port does not open |
-| Unique device ID | Reads as 0 |
-| Reset to the boot loader | Normal reset: CPU1 selects the boot mode |
-| UART DMA | UARTs use interrupts |
-| Watchdog | Off. Only `systemReset()` uses it |
-| `AV32_IF_STAND` flag, save and update requests | Never sent |
-| Settings in the internal flash | Not possible with TI's flash API: its licence is not compatible with the GPL. Settings need an external flash chip |
-| Timers, servos, camera control, soft serial, PPM and PWM receivers, SPI receivers, transponder, 4-way interface, HC-SR04, RTC6705 | Compiled out in `target.h` |
-| 3D mode | The motor side refuses to arm while the feature is on |
-| Beacon tones of the motors | No effect |
-| USB | The device has none |
+| Function | What happens | Does a pilot miss it? |
+|---|---|---|
+| Beacon tones of the motors | No effect | **Yes**, to find a lost craft. The motor side and the interface need it first. Until then use a beeper |
+| Update request | Never sent | **Yes**, for an update without a programmer. It needs a boot loader on CPU1 first |
+| I2C | Stub. Each transfer fails, so the sensor is "not found" | **Yes**, if the board or the GPS module has a compass or a barometer on I2C. The next one to build |
+| Single-wire UART | The port does not open | Only with an analog video transmitter (SmartAudio, Tramp) or SmartPort. Digital video and CRSF use two wires |
+| Pin inversion of a UART | Does nothing: CPU1 owns the pins | Only with an SBUS receiver. CPU1 can invert the pin |
+| 3D mode | The motor side refuses to arm while the feature is on. The OSD says so | Few: normal flight, acro and crash flip do not use it |
+| Servos, camera control | Compiled out in `target.h` | No, not on a quadcopter with a fixed camera |
+| Timers, soft serial, PPM and PWM receivers, SPI receivers, transponder, 4-way interface, HC-SR04, RTC6705 | Compiled out in `target.h` | No: old hardware, or made for separate ESCs |
+| PWM, OneShot, Multishot, brushed motors | Stub. Betaflight uses its null motor device | No: no motor signal leaves the chip |
+| Pin configuration, unused pins, debug pins | Only the direction of outputs is written: CPU1 owns the pins | No: the board is fixed |
+| Unique device ID | Reads as 0 | No: only the Configurator shows it |
+| Reset to the boot loader | Normal reset: CPU1 selects the boot mode | No, as long as an update needs a programmer |
+| UART DMA | UARTs use interrupts | No: it only costs CPU time |
+| Watchdog | Off. Only `systemReset()` uses it | No: CPU1 sees that the messages stop, and acts |
+| Settings in the internal flash | Not possible with TI's flash API: its licence is not compatible with the GPL. Settings need an external flash chip | No, with that chip |
+| USB | The device has none | No, if the board has a USB to serial converter |
 
 ## Safety behaviour
 

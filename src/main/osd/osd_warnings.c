@@ -40,6 +40,7 @@
 #include "drivers/time.h"
 #include "drivers/dshot.h"
 #include "drivers/motor.h"
+#include "drivers/motor_link.h"
 
 #include "fc/core.h"
 #include "fc/rc.h"
@@ -174,6 +175,7 @@ static bool buildEscWarningMessage(char *warningText, bool isDshot) {
 
 #if ENABLE_MOTOR_POWER_STATUS
 #define MOTOR_POWER_WARNING_PERIOD_US 1000000
+#define TEST_STAND_WARNING_PERIOD_US 700000
 
 // The first warning comes at once. After that it takes turns with the warnings of lower
 // priority, so a long heat warning does not hide a low battery or a weak radio link.
@@ -640,11 +642,9 @@ static inline __attribute__((always_inline)) void renderStandardWarning(char *wa
 
 }
 
-void renderOsdWarning(char *warningText, bool *blinking, uint8_t *displayAttr)
-{
-    renderStandardWarning(warningText, blinking, displayAttr);
-
 #if ENABLE_MOTOR_POWER_STATUS
+static void addMotorPowerWarning(char *warningText, bool *blinking, uint8_t *displayAttr)
+{
     motorPowerStatus_t status;
     if (!osdWarnGetState(OSD_WARNING_ESC_FAIL) || !motorGetPowerStatus(&status)) {
         return;
@@ -661,6 +661,31 @@ void renderOsdWarning(char *warningText, bool *blinking, uint8_t *displayAttr)
     } else if (!warningText[0]) {
         renderMotorSensorWarning(warningText, displayAttr, &status);
     }
+}
+#endif
+
+#ifdef USE_MOTOR_LINK
+// No setting hides this, because flying with the limits of a test stand can end in a crash.
+// It takes turns with all other warnings. The time differs from their 0.5 s and 1 s, so that
+// it does not hide always the same one.
+static void addTestStandWarning(char *warningText, bool *blinking, uint8_t *displayAttr)
+{
+    if (motorLinkIsTestStand() && (!warningText[0] || (micros() / TEST_STAND_WARNING_PERIOD_US) % 2 == 0)) {
+        tfp_sprintf(warningText, " TEST STAND");
+        *displayAttr = DISPLAYPORT_SEVERITY_WARNING;
+        *blinking = false;
+    }
+}
+#endif
+
+void renderOsdWarning(char *warningText, bool *blinking, uint8_t *displayAttr)
+{
+    renderStandardWarning(warningText, blinking, displayAttr);
+#if ENABLE_MOTOR_POWER_STATUS
+    addMotorPowerWarning(warningText, blinking, displayAttr);
+#endif
+#ifdef USE_MOTOR_LINK
+    addTestStandWarning(warningText, blinking, displayAttr);
 #endif
 }
 

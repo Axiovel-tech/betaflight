@@ -24,6 +24,8 @@
 
 #include "platform.h"
 
+#include "drivers/motor_link.h"
+
 #include "fc/runtime_config.h"
 #include "io/beeper.h"
 
@@ -98,6 +100,15 @@ const char *getArmingDisableFlagName(armingDisableFlags_e flag)
     if (!flag) {
         return "NONE";
     }
+#ifdef USE_MOTOR_LINK
+    // The motors have no telemetry until the motor control program is ready. Say what is wrong with it.
+    if ((flag & -flag) == ARMING_DISABLED_DSHOT_TELEM) {
+        const char *reason = motorLinkGetNotReadyReason();
+        if (reason) {
+            return reason;
+        }
+    }
+#endif
     unsigned idx = ffs(flag & -flag) - 1;   // use LSB if there are multiple bits set
     return idx < ARRAYLEN(armingDisableFlagNames) ? armingDisableFlagNames[idx] : "UNKNOWN";
 }

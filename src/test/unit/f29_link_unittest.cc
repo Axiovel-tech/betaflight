@@ -29,8 +29,11 @@
 
 extern "C" {
 #include "f29/platform.h"
+#include "build/version.h"
 #include "av32_link.h"
 
+static char testRevision[] = "0a2b3c4d5";
+const char * const shortGitRevision = testRevision;
 void f29MemoryBarrierAt(const volatile uint32_t *) { StatusWriter::barrier(); }
 }
 
@@ -280,6 +283,32 @@ TEST_F(F29Link, ReaderNeverGetsAMixedStatusFromASecondThread)
     EXPECT_EQ(0u, backwards);
     EXPECT_GT(lastEpoch, 7u);
     RecordProperty("received", received);
+}
+
+TEST_F(F29Link, IdentityHasTheBuild)
+{
+    av32LinkInit(&commandBox, &statusBox, 0);
+    EXPECT_EQ(0x0a2b3c4du, commandBox.ident.build);
+
+    // A build outside of git
+    strcpy(testRevision, "norevis");
+    av32LinkInit(&commandBox, &statusBox, 0);
+    EXPECT_EQ(0u, commandBox.ident.build);
+    strcpy(testRevision, "0a2b3c4d5");
+}
+
+TEST_F(F29Link, IdentityOfTheOtherSide)
+{
+    av32LinkInit(&commandBox, &statusBox, 0);
+    memset(&statusBox, 0, sizeof(statusBox));
+    av32_if_ident_t ident;
+    EXPECT_FALSE(av32LinkGetIdent(&ident));
+
+    // It is also there for another version, whose messages cannot be read
+    writer.start(9, AV32_IF_VERSION + 1);
+    ASSERT_TRUE(av32LinkGetIdent(&ident));
+    EXPECT_EQ(AV32_IF_VERSION + 1, ident.version);
+    EXPECT_EQ(9u, ident.epoch);
 }
 
 TEST_F(F29Link, SecondThreadNeverGetsAMixedCommand)

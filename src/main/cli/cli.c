@@ -80,6 +80,7 @@ bool cliMode = false;
 #include "drivers/lcd_console.h"
 #include "drivers/light_led.h"
 #include "drivers/motor.h"
+#include "drivers/motor_link.h"
 #include "drivers/rangefinder/rangefinder_hcsr04.h"
 #include "drivers/resource.h"
 #include "drivers/sdcard.h"
@@ -4980,6 +4981,31 @@ RAM_CODE static void cliMotor(const char *cmdName, char *cmdline)
     }
 }
 
+#ifdef USE_MOTOR_LINK
+static void cliMotorLink(const char *cmdName, char *cmdline)
+{
+    char text[MOTOR_LINK_TEXT_LENGTH];
+    bool isAccepted = true;
+
+    if (strcasecmp(cmdline, "save") == 0) {
+        isAccepted = motorLinkRequest(MOTOR_LINK_SAVE);
+    } else if (strcasecmp(cmdline, "restart") == 0) {
+        isAccepted = motorLinkRequest(MOTOR_LINK_RESTART_FC);
+    } else if (!isEmpty(cmdline)) {
+        cliShowParseError(cmdName);
+        return;
+    }
+
+    if (!isAccepted) {
+        cliPrintErrorLinef(cmdName, "NOT POSSIBLE NOW");
+        return;
+    }
+    for (unsigned line = 0; motorLinkGetText(line, text); line++) {
+        cliPrintLine(text);
+    }
+}
+#endif
+
 #ifndef MINIMAL_CLI
 RAM_CODE static void cliPlaySound(const char *cmdName, char *cmdline)
 {
@@ -6547,6 +6573,12 @@ RAM_CODE static void cliStatus(const char *cmdName, char *cmdline)
         cliPrintf(" %s", getArmingDisableFlagName(flag));
     }
     cliPrintLinefeed();
+
+#ifdef USE_MOTOR_LINK
+    if (motorLinkIsTestStand()) {
+        cliPrintLine("TEST STAND: not for flight");
+    }
+#endif
 
 #ifdef USE_DSHOT_BITBANG
     static const char * const dshotBitbangStatusNames[] = { "OK", "MOTOR_PIN_CONFLICT", "NO_PACER", "TOO_MANY_PORTS", "DMA_ERROR" };
@@ -8865,6 +8897,9 @@ const clicmd_t cmdTable[] = {
     CLI_COMMAND_DEF("mode_color", "configure mode and special colors", NULL, cliModeColor),
 #endif
     CLI_COMMAND_DEF("motor",  "get/set motor", "<index> [<value>]", cliMotor),
+#ifdef USE_MOTOR_LINK
+    CLI_COMMAND_DEF("motor_link", "motor control program", "[save | restart]", cliMotorLink),
+#endif
 #ifdef USE_USB_MSC
 #ifdef USE_RTC_TIME
     CLI_COMMAND_DEF("msc", "switch into msc mode", "[<timezone offset minutes>]", cliMsc),

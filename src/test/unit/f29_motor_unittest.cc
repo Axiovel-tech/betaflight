@@ -19,18 +19,22 @@
  * If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <string>
+
 #include "f29_status_writer.h"
 
 extern "C" {
 #include "f29/platform.h"
 
 #include "build/debug.h"
+#include "build/version.h"
 #include "config/feature.h"
 #include "drivers/accgyro/accgyro.h"
 #include "drivers/dshot.h"
 #include "drivers/dshot_command.h"
 #include "drivers/motor.h"
 #include "drivers/motor_impl.h"
+#include "drivers/motor_link.h"
 #include "drivers/system.h"
 #include "drivers/time.h"
 #include "fc/core.h"
@@ -43,6 +47,7 @@ extern "C" {
 uint32_t testCommandBox[sizeof(av32_if_cmd_box_t) / sizeof(uint32_t)];
 uint32_t testStatusBox[sizeof(av32_if_status_box_t) / sizeof(uint32_t)];
 uint32_t SystemCoreClock = 200000000;
+const char * const shortGitRevision = "1a2b3c4d5";
 
 motorConfig_t motorConfig_System;
 motorLinkConfig_t motorLinkConfig_System;
@@ -57,6 +62,7 @@ static uint32_t nowUs;
 static int16_t gyroCelsius;
 static bool telemetryCleaned;
 static bool crashFlip;
+static bool is3dMode;
 static uint8_t dshotCommand[4];     // in the queue, 0 is none
 static dispatchEntry_t *dispatched;
 static int savedCount;
@@ -66,7 +72,7 @@ uint32_t getCycleCounter(void) { return nowUs * 200; }
 uint32_t clockMicrosToCycles(uint32_t micros) { return micros * 200; }
 int32_t clockCyclesToMicros(int32_t cycles) { return cycles / 200; }
 timeUs_t micros(void) { return nowUs; }
-bool featureIsEnabled(const uint32_t) { return false; }
+bool featureIsEnabled(const uint32_t mask) { return is3dMode && mask == FEATURE_3D; }
 gyroDev_t *gyroActiveDev(void) { return &gyroDev; }
 void gyroReadTemperature(void) {}
 int16_t gyroGetTemperature(void) { return gyroCelsius; }
@@ -107,6 +113,7 @@ protected:
         gyroDev = {};
         gyroCelsius = 0;
         crashFlip = false;
+        is3dMode = false;
         memset(dshotCommand, 0, sizeof(dshotCommand));
         dispatched = nullptr;
         savedCount = 0;
@@ -139,6 +146,14 @@ protected:
         StatusWriter::copyWords(&command, &commandBox->slot[commandBox->current & 1], sizeof(command));
         EXPECT_EQ(referenceCrc(&command, offsetof(av32_if_cmd_t, crc)), command.crc);
         return command;
+    }
+
+    // One line of the CLI command, or nothing after the last line
+    static std::string text(unsigned line)
+    {
+        char buffer[MOTOR_LINK_TEXT_LENGTH];
+        const bool isLine = motorLinkGetText(line, buffer);
+        return isLine ? buffer : "";
     }
 
     void expectMotorsOff()
@@ -268,6 +283,169 @@ TEST_F(F29Motor, GyroTemperatureCountStopsWithTheGyro)
     gyroDev.detectedEXTI++;
     nowUs += 100000;
     EXPECT_EQ(first.imu_count + 1, runLoop(0).imu_count);
+}
+
+TEST_F(F29Motor, SaveRequestStaysUntilTheAnswer)
+{
+    writer.send(makeStatus());
+    EXPECT_EQ(AV32_IF_REQ_NONE, runLoop(0).request);
+
+    ASSERT_TRUE(motorLinkRequest(MOTOR_LINK_SAVE));
+    const av32_if_cmd_t command = runLoop(0);
+    EXPECT_EQ(AV32_IF_REQ_SAVE, command.request);
+    EXPECT_NE(0, command.request_id);
+    EXPECT_EQ(command.request_id, runLoop(0).request_id);
+    EXPECT_EQ("Last request: save, waiting", text(5));
+
+    av32_if_status_t status = makeStatus();
+    status.request_done = command.request_id;
+    writer.send(status);
+    runLoop(0);
+    EXPECT_EQ(AV32_IF_REQ_NONE, runLoop(0).request);
+    EXPECT_EQ("Last request: save, done", text(5));
+
+    // The next request has a new number
+    ASSERT_TRUE(motorLinkRequest(MOTOR_LINK_RESTART_FC));
+    const av32_if_cmd_t next = runLoop(0);
+    EXPECT_EQ(AV32_IF_REQ_RESTART_FC, next.request);
+    EXPECT_NE(command.request_id, next.request_id);
+}
+
+// The motor side forgets what it has done when it restarts. An old restart request in the
+// messages would then stop Betaflight in flight.
+TEST_F(F29Motor, RequestWithoutAnswerDoesNotStay)
+{
+    writer.send(makeStatus());
+    ASSERT_TRUE(motorLinkRequest(MOTOR_LINK_RESTART_FC));
+    EXPECT_EQ(AV32_IF_REQ_RESTART_FC, runLoop(0).request);
+    nowUs += 1100000;
+    runLoop(0);
+    EXPECT_EQ(AV32_IF_REQ_NONE, runLoop(0).request);
+    EXPECT_EQ("Last request: restart, no answer", text(5));
+}
+
+TEST_F(F29Motor, NoRequestWhileArmed)
+{
+    writer.send(makeStatus());
+    ASSERT_TRUE(motorLinkRequest(MOTOR_LINK_RESTART_FC));
+    armingFlags = ARMED;
+    EXPECT_EQ(AV32_IF_REQ_NONE, runLoop(1000).request);     // the first message that says "armed" has none
+    EXPECT_FALSE(motorLinkRequest(MOTOR_LINK_SAVE));
+    EXPECT_EQ(AV32_IF_REQ_NONE, runLoop(1000).request);
+}
+
+TEST_F(F29Motor, SaveOfTheConfiguratorAlsoAsksTheMotorSide)
+{
+    writer.send(makeStatus());
+    memset(dshotCommand, DSHOT_CMD_SAVE_SETTINGS, sizeof(dshotCommand));
+    runLoop(0);
+    memset(dshotCommand, 0, sizeof(dshotCommand));
+    ASSERT_NE(nullptr, dispatched);
+    dispatched->dispatch(dispatched);
+    EXPECT_EQ(1, savedCount);
+    EXPECT_EQ(AV32_IF_REQ_SAVE, runLoop(0).request);
+}
+
+TEST_F(F29Motor, TestStandIsOffUntilTheUserSetsIt)
+{
+    writer.send(makeStatus());
+    EXPECT_FALSE(motorLinkIsTestStand());
+    EXPECT_FALSE(runLoop(0).flags & AV32_IF_STAND);
+
+    ASSERT_TRUE(motorLinkSetTestStand(true));
+    EXPECT_TRUE(runLoop(0).flags & AV32_IF_STAND);
+    EXPECT_EQ("Test stand: ON", text(4));
+
+    // It does not change in flight
+    armingFlags = ARMED;
+    EXPECT_FALSE(motorLinkSetTestStand(false));
+    EXPECT_TRUE(runLoop(1000).flags & AV32_IF_STAND);
+    armingFlags = 0;
+
+    // A restart ends it
+    ASSERT_TRUE(dshotPwmDevInit(&device, &config));
+    EXPECT_FALSE(motorLinkIsTestStand());
+    EXPECT_FALSE(runLoop(0).flags & AV32_IF_STAND);
+    EXPECT_EQ("Test stand: OFF", text(4));
+}
+
+TEST_F(F29Motor, ReasonWhyItDoesNotArm)
+{
+    const auto reason = [this](uint16_t state, uint16_t faults = 0) {
+        av32_if_status_t status = makeStatus();
+        status.state = state;
+        status.faults = faults;
+        writer.send(status);
+        runLoop(0);
+        const char *result = motorLinkGetNotReadyReason();
+        EXPECT_TRUE(!result || strlen(result) <= 12) << result;     // OSD_WARNINGS_PREFFERED_SIZE
+        return std::string(result ? result : "");
+    };
+
+    for (const uint16_t state : { AV32_IF_ST_READY, AV32_IF_ST_ARMED, AV32_IF_ST_TEST }) {
+        EXPECT_EQ("", reason(state, AV32_IF_FAULT_DRIVERS | AV32_IF_FAULT_RELEASE));
+    }
+    EXPECT_EQ("ESC WAITING", reason(AV32_IF_ST_DISARMED));
+    EXPECT_EQ("NO ESC FW", reason(AV32_IF_ST_NO_APP));
+    EXPECT_EQ("ESC UPDATE", reason(AV32_IF_ST_UPDATING));
+    EXPECT_EQ("ESC RESTART", reason(AV32_IF_ST_RESTARTING));
+    EXPECT_EQ("ESC SELFTEST", reason(AV32_IF_ST_FAULT, AV32_IF_FAULT_SELFTEST));
+    EXPECT_EQ("ESC DRIVER", reason(AV32_IF_ST_DISARMED, AV32_IF_FAULT_DRIVERS));
+
+    // A development build has release 0 and does not refuse
+    EXPECT_EQ("ESC WAITING", reason(AV32_IF_ST_DISARMED, AV32_IF_FAULT_RELEASE));
+    statusBox->ident.release = 7;
+    EXPECT_EQ("ESC RELEASE", reason(AV32_IF_ST_DISARMED, AV32_IF_FAULT_RELEASE));
+    statusBox->ident.release = 0;
+
+    is3dMode = true;
+    EXPECT_EQ("ESC NO 3D", reason(AV32_IF_ST_DISARMED));
+    is3dMode = false;
+
+    nowUs += 10000;
+    runLoop(0);
+    EXPECT_STREQ("NO ESC LINK", motorLinkGetNotReadyReason());
+
+    writer.start(5, AV32_IF_VERSION - 1);
+    runLoop(0);
+    EXPECT_STREQ("ESC FW OLD", motorLinkGetNotReadyReason());
+    writer.start(5, AV32_IF_VERSION + 1);
+    runLoop(0);
+    EXPECT_STREQ("FC FW OLD", motorLinkGetNotReadyReason());
+
+    memset(testStatusBox, 0, sizeof(testStatusBox));
+    runLoop(0);
+    EXPECT_STREQ("NO ESC FW", motorLinkGetNotReadyReason());
+}
+
+TEST_F(F29Motor, TextForTheUser)
+{
+    statusBox->ident.release = 7;
+    statusBox->ident.build = 0x00c0ffee;
+    av32_if_status_t status = makeStatus();
+    status.faults = AV32_IF_FAULT_MOTOR;
+    status.warnings = AV32_IF_WARN_HEAT;
+    status.restarts = 65535;
+    writer.send(status);
+    runLoop(0);
+
+    char version[MOTOR_LINK_TEXT_LENGTH];
+    motorLinkGetVersion(version);
+    EXPECT_STREQ("2.7 00c0ffee", version);
+    EXPECT_EQ("FC: interface 2, release 0, build 1a2b3c4d", text(0));
+    EXPECT_EQ("ESC: interface 2, release 7, build 00c0ffee", text(1));
+    EXPECT_EQ("State: READY", text(2));
+    EXPECT_EQ("Faults: 0x0040, warnings: 0x0008, ESC restarts: 65535", text(3));
+    EXPECT_EQ("Last request: none", text(5));
+    EXPECT_EQ("", text(6));
+
+    memset(testStatusBox, 0, sizeof(testStatusBox));
+    runLoop(0);
+    EXPECT_EQ("ESC: no program", text(1));
+    EXPECT_EQ("State: NO ESC FW", text(2));
+    EXPECT_EQ("Faults: unknown", text(3));
+    motorLinkGetVersion(version);
+    EXPECT_STREQ("NONE", version);
 }
 
 // The motor side, reduced to the rules for a disarmed craft: "ready" after 100 ms of good frames with all values zero and the right

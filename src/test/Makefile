@@ -522,6 +522,7 @@ osd_unittest_SRC := \
 
 osd_unittest_DEFINES := \
 		ENABLE_MOTOR_POWER_STATUS=1 \
+		USE_MOTOR_LINK= \
 		USE_OSD= \
 		USE_GPS= \
 		USE_RTC_TIME= \
@@ -1214,7 +1215,10 @@ f29_link_unittest_INCLUDE_DIRS := \
 
 f29_motor_unittest_SRC := \
             $(TEST_DIR)/f29_link_test.c \
-            $(TEST_DIR)/f29_motor_test.c
+            $(TEST_DIR)/f29_motor_test.c \
+            $(USER_DIR)/common/maths.c \
+            $(USER_DIR)/common/printf.c \
+            $(USER_DIR)/common/typeconversion.c
 
 f29_motor_unittest_INCLUDE_DIRS := \
             $(TEST_DIR)/f29 \

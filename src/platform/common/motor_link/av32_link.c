@@ -27,9 +27,17 @@
 
 #include "platform.h"
 
+#include "build/version.h"
+
 #include "av32_link.h"
 
 #include "platform/motor_link.h"
+
+// Number of the pair of programs that were tested together. 0 is a development build. The
+// motor side does not arm if it has a release number and this one is different.
+#ifndef MOTOR_LINK_RELEASE
+#define MOTOR_LINK_RELEASE 0
+#endif
 
 // The messages have 16-bit fields but are copied as words. Without this attribute the
 // compiler may move a field access across the copy.
@@ -78,6 +86,23 @@ FAST_CODE static uint32_t copyWithCrc(volatile messageWord_t *to, const volatile
     return ~crc;
 }
 
+// The first 8 hexadecimal digits of the commit. 0 if the revision is not known.
+static uint32_t getBuild(void)
+{
+    uint32_t build = 0;
+    for (unsigned i = 0; i < 8; i++) {
+        const char c = shortGitRevision[i];
+        if (c >= '0' && c <= '9') {
+            build = build << 4 | (c - '0');
+        } else if (c >= 'a' && c <= 'f') {
+            build = build << 4 | (c - 'a' + 10);
+        } else {
+            return 0;
+        }
+    }
+    return build;
+}
+
 void av32LinkInit(av32_if_cmd_box_t *command, const av32_if_status_box_t *status, uint32_t now)
 {
     crcInit();
@@ -101,8 +126,8 @@ void av32LinkInit(av32_if_cmd_box_t *command, const av32_if_status_box_t *status
     av32LinkSend(&stop, now);
 
     ident->version = AV32_IF_VERSION;
-    ident->release = 0;
-    ident->build = 0;
+    ident->release = MOTOR_LINK_RELEASE;
+    ident->build = getBuild();
     ident->epoch = epoch;
     ident->state = AV32_IF_RUNNING;
     ident->reserved[0] = 0;
@@ -174,8 +199,17 @@ FAST_CODE bool av32LinkReceive(av32_if_status_t *status, uint32_t now, uint32_t 
     return false;
 }
 
-void av32LinkRequest(uint16_t request)
+uint16_t av32LinkRequest(uint16_t request)
 {
     pendingRequest = request;
-    requestId++;
+    return ++requestId;
+}
+
+bool av32LinkGetIdent(av32_if_ident_t *ident)
+{
+    if (!statusBox || statusBox->ident.magic != AV32_IF_MAGIC) {
+        return false;
+    }
+    *ident = statusBox->ident;
+    return true;
 }

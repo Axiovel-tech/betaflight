@@ -40,6 +40,7 @@
 
 #include "config/config.h"
 
+#include "drivers/motor_link.h"
 #include "drivers/system.h"
 
 #include "fc/board_info.h"
@@ -204,11 +205,40 @@ static const void *cmsx_FirmwareInit(displayPort_t *pDisp)
 }
 #endif
 
+#ifdef USE_MOTOR_LINK
+static char motorVersion[MOTOR_LINK_TEXT_LENGTH];
+static char testStandStatus[4];
+
+static const void *cmsx_FirmwareOnDisplayUpdate(displayPort_t *pDisp, const OSD_Entry *selected)
+{
+    UNUSED(pDisp);
+    UNUSED(selected);
+
+    motorLinkGetVersion(motorVersion);
+    tfp_sprintf(testStandStatus, motorLinkIsTestStand() ? " ON" : "OFF");
+
+    return NULL;
+}
+
+static const void *cmsToggleTestStand(displayPort_t *pDisp, const void *self)
+{
+    UNUSED(pDisp);
+    UNUSED(self);
+
+    motorLinkSetTestStand(!motorLinkIsTestStand());
+
+    return NULL;
+}
+#endif
+
 static const OSD_Entry menuFirmwareEntries[] = {
     { "--- INFO ---", OME_Label, NULL, NULL },
     { "FWID", OME_String, NULL, FC_FIRMWARE_IDENTIFIER },
     { "FWVER", OME_String, NULL, FC_VERSION_STRING },
     { "GITREV", OME_String, NULL, __REVISION__ },
+#ifdef USE_MOTOR_LINK
+    { "ESCVER", OME_String | DYNAMIC, NULL, motorVersion },
+#endif
     { "TARGET", OME_String, NULL, __TARGET__ },
 #if defined(USE_BOARD_INFO)
     { "MFR", OME_String, NULL, manufacturerId },
@@ -216,6 +246,9 @@ static const OSD_Entry menuFirmwareEntries[] = {
 #endif
     { "--- SETUP ---", OME_Label, NULL, NULL },
     { "CALIBRATE",     OME_Submenu, cmsMenuChange, &cmsx_menuCalibration},
+#ifdef USE_MOTOR_LINK
+    { "TEST STAND", OME_Funcall | DYNAMIC, cmsToggleTestStand, testStandStatus },
+#endif
     { "BACK", OME_Back, NULL, NULL },
     { NULL, OME_END, NULL, NULL}
 };
@@ -231,7 +264,11 @@ CMS_Menu cmsx_menuFirmware = {
     .onEnter = NULL,
 #endif
     .onExit = NULL,
+#ifdef USE_MOTOR_LINK
+    .onDisplayUpdate = cmsx_FirmwareOnDisplayUpdate,
+#else
     .onDisplayUpdate = NULL,
+#endif
     .entries = menuFirmwareEntries
 };
 #endif

@@ -51,7 +51,11 @@ VERSION = 2
 MOTORS = 4
 TICKS_PER_S = 200_000_000
 FLAG_OUTPUT, FLAG_ARMED = 1, 2
+FLAG_STAND = 16
 FLAG_REVERSE_SHIFT = 8      # one bit for each motor
+REQUEST_NONE, REQUEST_RESTART, REQUEST_SAVE = 0, 1, 2
+FAULT_SELFTEST = 8
+BUILD = 0x00C0FFEE
 WAITING, WRONG_VERSION, DISARMED, READY, ARMED, FAULT = 0, 1, 3, 4, 5, 10
 WARN_HEAT, WARN_LAND = 0x08, 0x10
 VALUE_SCALE = 16
@@ -91,6 +95,9 @@ class MotorSide:
         self.corrupt = False
         self.fault = False
         self.warnings = self.heat = self.limit_cause = 0
+        self.answers_requests = True
+        self.request_done = 0
+        self.requests = []
         self.limit = 2047 * VALUE_SCALE
         self.rpm = [0.0] * MOTORS
         self.last_command = b""
@@ -104,7 +111,7 @@ class MotorSide:
         self.last_sequence = self.last_good = self.zero_since = None
         self.new_challenge()
         self.running = True
-        self.memory[STATUS_OFFSET:STATUS_OFFSET + IDENT.size] = IDENT.pack(MAGIC, version, 0, 0, epoch, 2, 0, 0)
+        self.memory[STATUS_OFFSET:STATUS_OFFSET + IDENT.size] = IDENT.pack(MAGIC, version, 0, BUILD, epoch, 2, 0, 0)
         self.version = version
 
     def new_challenge(self):
@@ -132,12 +139,16 @@ class MotorSide:
         command = self.read_command()
         values = [0] * MOTORS
         if command:
-            epoch, sequence, _, flags, _, _, _, _, token, *values = command[:13]
+            epoch, sequence, _, flags, _, request, request_id, _, token, *values = command[:13]
             if epoch != self.fc_epoch:
                 # A start of Betaflight: an old "armed" must not start a motor
                 self.fc_epoch = epoch
+                self.request_done = 0
                 self.new_challenge()
                 self.state = DISARMED
+            if request != REQUEST_NONE and request_id != self.request_done and self.answers_requests:
+                self.request_done = request_id
+                self.requests.append(request)
             if sequence != self.last_sequence:
                 self.last_sequence = sequence
                 self.last_good = now
@@ -170,8 +181,9 @@ class MotorSide:
         self.follow(now)
 
         self.sequence += 1
-        fields = [self.epoch, self.sequence, now & 0xFFFFFFFF, self.state, 0, self.challenge, self.last_sequence or 0,
-                  2480, 0, self.limit, self.limit_cause, 0, 0, self.heat, self.warnings]
+        fields = [self.epoch, self.sequence, now & 0xFFFFFFFF, self.state, FAULT_SELFTEST if self.fault else 0, self.challenge,
+                  self.last_sequence or 0, 2480, 0, self.limit, self.limit_cause, self.request_done, 0, self.heat,
+                  self.warnings]
         for rpm in self.rpm:
             erpm = rpm * POLE_PAIRS
             turning = erpm > 700
@@ -241,16 +253,13 @@ class Simulation:
         self.arm_switch = False
         self.crash_flip_switch = False
         self.throttle = 1000
-        self.roll = 1500
+        self.roll = self.pitch = self.yaw = 1500
         self.script = None
         self.record = hashlib.sha256()
-        self.osd = set()
+        self.osd = set()        # all texts since the last clear()
+        self.screen = {}        # row: {column: character}, as the goggles show it now
 
-        with open(os.path.join(workdir, "config.txt"), "w") as f:
-            f.write(LINK_CONFIG)
-        config = subprocess.run([binary, "--config", "config.txt"], cwd=workdir, timeout=60, capture_output=True, text=True)
-        check(config.returncode == 0, "SITL does not accept the configuration:\n" + config.stdout[-1000:])
-
+        self.configure(LINK_CONFIG)
         path = os.path.join(workdir, "motor_link")
         with open(path, "w+b") as f:
             f.truncate(FILE_SIZE)
@@ -259,6 +268,13 @@ class Simulation:
         self.pwm = open_socket(PWM_PORT)
         self.raw = open_socket(PWM_RAW_PORT)
         self.out = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+
+    def configure(self, text):
+        with open(os.path.join(self.workdir, "config.txt"), "w") as f:
+            f.write(text)
+        config = subprocess.run([self.binary, "--config", "config.txt"], cwd=self.workdir, timeout=60, capture_output=True,
+                                text=True)
+        check(config.returncode == 0, "SITL does not accept the configuration:\n" + config.stdout[-1000:])
 
     def close(self):
         self.stop_sitl()
@@ -280,7 +296,7 @@ class Simulation:
             return self.script.packets[self.step][1]
         arm = 2000 if self.arm_switch else 1000
         crash_flip = 2000 if self.crash_flip_switch else 1000
-        return struct.pack("<d16H", self.t, self.roll, 1500, self.throttle, 1500, arm, crash_flip, *[1000] * 10)
+        return struct.pack("<d16H", self.t, self.roll, self.pitch, self.throttle, self.yaw, arm, crash_flip, *[1000] * 10)
 
     def start_sitl(self):
         with open(os.path.join(self.workdir, "sitl.log"), "a") as log:
@@ -321,8 +337,12 @@ class Simulation:
         for part in [self.memory[:]] + answers:
             self.record.update(part)
         for command, payload in self.goggles.messages():
+            if command == MSP_DISPLAYPORT and payload[0] == 2:
+                self.screen = {}
             if command == MSP_DISPLAYPORT and payload[0] == 3:
-                self.osd.add(payload[4:].decode("ascii", "replace").strip())
+                text = payload[4:].decode("ascii", "replace")
+                self.osd.add(text.strip())
+                self.screen.setdefault(payload[1], {}).update(enumerate(text, payload[2]))
 
     def run(self, seconds):
         for _ in range(round(seconds * GYRO_RATE_HZ)):
@@ -337,10 +357,40 @@ class Simulation:
         fields = COMMAND.unpack_from(self.memory, COMMAND_OFFSET + SLOTS_OFFSET + current * COMMAND.size)
         return bool(fields[3] & FLAG_ARMED), fields[9:13], fields[0], fields[8]
 
-    def reversed_motors(self):
+    def command_flags(self):
         current = struct.unpack_from("<I", self.memory, COMMAND_OFFSET + IDENT.size)[0] & 1
-        flags = COMMAND.unpack_from(self.memory, COMMAND_OFFSET + SLOTS_OFFSET + current * COMMAND.size)[3]
-        return flags >> FLAG_REVERSE_SHIFT & 0xF
+        return COMMAND.unpack_from(self.memory, COMMAND_OFFSET + SLOTS_OFFSET + current * COMMAND.size)[3]
+
+    def reversed_motors(self):
+        return self.command_flags() >> FLAG_REVERSE_SHIFT & 0xF
+
+    def lines(self):
+        return ["".join(row.get(i, " ") for i in range(max(row) + 1)) for _, row in sorted(self.screen.items())]
+
+    def stick(self, **position):
+        """Moves sticks for a moment. The OSD menu takes this as one key."""
+        for name, value in list(position.items()) + [("pause", 0)] + [(name, 1500) for name in position]:
+            if name == "pause":
+                self.run(0.1)
+            else:
+                setattr(self, name, value)
+        self.run(0.7)
+
+    def select_menu_item(self, name):
+        for _ in range(20):
+            if any(re.search("> *" + re.escape(name), line) for line in self.lines()):
+                self.stick(roll=2000)
+                return
+            self.stick(pitch=1000)
+        raise AssertionError(f"no menu item {name}: {self.lines()}")
+
+    def cli(self, line):
+        """Types a line and returns all that comes back in 0.3 s. "#" starts the CLI, "exit noreboot" ends it."""
+        start = len(self.msp.received)
+        self.msp.sock.sendall(line.encode() + b"\r\n")
+        self.run(0.3)
+        list(self.msp.messages())
+        return self.msp.received[start:].decode("ascii", "replace")
 
     def is_armed(self):
         return self.command()[0]
@@ -366,15 +416,17 @@ class Simulation:
         payload = self.request(MSP_MOTOR_TELEMETRY)
         return [struct.unpack_from("<IHBHHH", payload, 1 + 13 * i) for i in range(payload[0])]
 
-    def expect_refusal(self, name):
-        """The motor side must be the only reason, and the arm switch must have no effect."""
+    def expect_refusal(self, name, reason):
+        """The motor side must be the only reason, the OSD must name it (not with None), and the arm switch must have no effect."""
         self.check_arming_disabled(DSHOT_TELEM, name)
+        self.osd.clear()
         self.arm_switch = True
         self.throttle = 1000
         for _ in range(round(0.5 * GYRO_RATE_HZ)):
             self.advance()
             armed, values, *_ = self.command()
             check(not armed and not any(values), f"{name}: Betaflight armed")
+        check(reason is None or reason in self.osd, f"{name}: the OSD does not show {reason!r}: {sorted(self.osd)}")
         self.check_arming_disabled(DSHOT_TELEM | ARM_SWITCH, name)
 
     def expect_arming(self, name):
@@ -427,7 +479,7 @@ def osd_warnings(sim):
 def absent(sim):
     sim.start_sitl()
     sim.run_to(ARM_S)
-    sim.expect_refusal("absent")
+    sim.expect_refusal("absent", "NO ESC FW")
     sim.side.start(1)
     sim.expect_arming("absent, then started")
 
@@ -437,7 +489,7 @@ def wrong_version(sim):
     sim.start_sitl()
     sim.run_to(ARM_S)
     check(sim.side.state == WRONG_VERSION, "the motor side accepts the version")
-    sim.expect_refusal("wrong version")
+    sim.expect_refusal("wrong version", "FC FW OLD")
     sim.side.start(2)
     sim.expect_arming("wrong version, then updated")
 
@@ -447,7 +499,7 @@ def not_ready(sim):
     sim.side.start(1)
     sim.start_sitl()
     sim.run_to(ARM_S)
-    sim.expect_refusal("not ready")
+    sim.expect_refusal("not ready", "ESC SELFTEST")
     sim.side.fault = False
     sim.expect_arming("not ready, then ready")
 
@@ -460,7 +512,7 @@ def stopped(sim):
     sim.side.running = False
     sim.run(0.01)
     # The time of the messages wraps after 21.5 s. The old message must not look new then.
-    sim.expect_refusal("stopped")
+    sim.expect_refusal("stopped", "NO ESC LINK")
     sim.arm_switch = False
     stopped_at = sim.t
     while sim.t < stopped_at + 22:
@@ -495,7 +547,7 @@ def corrupt(sim):
     sim.side.start(1)
     sim.start_sitl()
     sim.run_to(ARM_S)
-    sim.expect_refusal("corrupt")
+    sim.expect_refusal("corrupt", "NO ESC LINK")
     sim.side.corrupt = False
     sim.expect_arming("corrupt, then good")
 
@@ -521,7 +573,7 @@ def lost_in_flight(sim):
     sim.throttle = 1000
     sim.side.corrupt = True
     sim.run(0.1)
-    sim.expect_refusal("after a loss in flight")
+    sim.expect_refusal("after a loss in flight", None)      # the OSD shows the statistics now
     sim.side.corrupt = False
     sim.expect_arming("after a loss in flight")
 
@@ -584,8 +636,80 @@ def direction(sim):
     check(all(sim.command()[1]) and sim.reversed_motors() == 0b1010, "wrong direction in normal flight")
 
 
+def expect_text(answer, *texts):
+    for text in texts:
+        check(text in answer, f"the CLI does not show {text!r}:\n{answer}")
+
+
+def cli_command(sim):
+    """Versions, state and requests of the motor side in the CLI."""
+    sim.side.start(1)
+    sim.start_sitl()
+    sim.run_to(ARM_S)
+    sim.cli("#")
+    expect_text(sim.cli("motor_link"), "ESC: interface 2, release 0, build 00c0ffee", "State: READY", "Test stand: OFF",
+                "Last request: none")
+
+    sim.cli("motor_link save")
+    check(sim.side.requests == [REQUEST_SAVE], f"the motor side got the requests {sim.side.requests}")
+    expect_text(sim.cli("motor_link"), "Last request: save, done")
+
+    sim.side.answers_requests = False
+    expect_text(sim.cli("motor_link save"), "Last request: save, waiting")
+    sim.run(1)
+    expect_text(sim.cli("motor_link"), "Last request: save, no answer")
+    sim.side.answers_requests = True
+    sim.run(0.1)
+    check(sim.side.requests == [REQUEST_SAVE], "an old request is still in the messages")
+
+    sim.cli("motor_link restart")
+    check(sim.side.requests == [REQUEST_SAVE, REQUEST_RESTART], f"the motor side got the requests {sim.side.requests}")
+
+    expect_text(sim.cli("motor_link nonsense"), "PARSING FAILED")
+    sim.side.fault = True
+    sim.run(0.1)
+    expect_text(sim.cli("motor_link"), "State: ESC SELFTEST", "Faults: 0x0008")
+    expect_text(sim.cli("status"), "Arming disable flags: CLI ESC SELFTEST")
+
+
+def test_stand(sim):
+    """The pilot switches it on in the OSD menu. It is on until the next restart, and the OSD always shows it."""
+    sim.configure("set osd_warnings_pos = 0\n")        # hides the warnings
+    sim.side.start(1)
+    sim.start_sitl()
+    sim.run_to(ARM_S)
+    check(not sim.command_flags() & FLAG_STAND, "test stand by default")
+
+    sim.throttle = 1500
+    sim.stick(yaw=1000, pitch=2000)
+    for item in ("FC&FIRMWARE", "TEST STAND"):
+        sim.select_menu_item(item)
+    check(any("00c0ffee" in line.lower() for line in sim.lines()), f"the menu does not show the version: {sim.lines()}")
+    check(any(re.search("TEST STAND +ON", line) for line in sim.lines()), f"the menu does not show the state: {sim.lines()}")
+    for item in ("BACK", "SAVE/EXIT", "EXIT"):
+        sim.select_menu_item(item)
+    sim.osd.clear()
+    sim.expect_arming("test stand")
+    check(sim.command_flags() & FLAG_STAND, "the messages do not say test stand")
+    sim.run(2)
+    check("TEST STAND" in sim.osd, f"the OSD does not show the test stand: {sorted(sim.osd)}")
+    sim.arm_switch = False
+    sim.run(0.1)
+
+    sim.stop_sitl()
+    sim.run(0.3)
+    start = sim.t
+    sim.start_sitl()
+    sim.osd.clear()
+    sim.run_to(start + ARM_S)
+    sim.expect_arming("after the test stand")
+    sim.run(2)
+    check(not sim.command_flags() & FLAG_STAND, "the test stand flag was saved")
+    check("TEST STAND" not in sim.osd, "the OSD shows an old test stand flag")
+
+
 SCENARIOS = (good, osd_warnings, absent, wrong_version, not_ready, stopped, restarted, corrupt, lost_in_flight,
-             sitl_restarted, direction)
+             sitl_restarted, direction, cli_command, test_stand)
 
 
 def play(binary, scenario):

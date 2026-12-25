@@ -105,6 +105,8 @@ extern "C" {
     batteryState_e simulationBatteryState;
     motorPowerStatus_t simulationMotorPowerStatus;
     bool simulationMotorPowerStatusValid;
+    bool simulationTestStand;
+    const char *simulationMotorLinkReason;
     uint8_t simulationBatteryCellCount;
     uint16_t simulationBatteryVoltage;
     uint8_t simulationBatteryPercentage;
@@ -1340,6 +1342,67 @@ TEST_F(OsdTest, TestElementWarningsMotorPower)
 }
 
 /*
+ * Tests that no setting hides the test stand warning, and that it does not hide the other warnings.
+ */
+TEST_F(OsdTest, TestElementWarningsTestStand)
+{
+    // given
+    osdElementConfigMutable()->item_pos[OSD_WARNINGS] = OSD_POS(9, 10);     // in no profile
+    osdConfigMutable()->enabledWarnings = 0;
+    osdWarnSetState(OSD_WARNING_BATTERY_CRITICAL, true);
+    osdAnalyzeActiveElements();
+    simulationBatteryState = BATTERY_CRITICAL;
+
+    const auto draw = [] {
+        displayClearScreen(&testDisplayPort, DISPLAY_CLEAR_WAIT);
+        osdRefresh();
+    };
+
+    // a hidden element stays hidden
+    draw();
+    displayPortTestBufferSubstring(9, 10, "           ");
+
+    // when
+    simulationTestStand = true;
+    simulationBatteryState = BATTERY_OK;
+    for (int i = 0; i < 20; i++) {
+        simulationTime += 100000;
+        draw();
+        displayPortTestBufferSubstring(9, 10, " TEST STAND");
+    }
+
+    // then other warnings take turns with it
+    simulationBatteryState = BATTERY_CRITICAL;
+    char text[OSD_WARNINGS_MAX_SIZE + 1];
+    bool blinking;
+    uint8_t attr;
+    int standCount = 0;
+    int batteryCount = 0;
+    for (int i = 0; i < 140; i++) {
+        simulationTime += 100000;
+        renderOsdWarning(text, &blinking, &attr);
+        standCount += !strcmp(text, " TEST STAND");
+        batteryCount += !strcmp(text, " LAND NOW");
+    }
+    EXPECT_EQ(70, standCount);
+    EXPECT_EQ(70, batteryCount);
+
+    simulationTestStand = false;
+    simulationBatteryState = BATTERY_OK;
+}
+
+TEST_F(OsdTest, TestArmingDisabledByTheMotorSide)
+{
+    EXPECT_STREQ("DSHOT_TELEM", getArmingDisableFlagName(ARMING_DISABLED_DSHOT_TELEM));
+    simulationMotorLinkReason = "NO ESC FW";
+    EXPECT_STREQ("NO ESC FW", getArmingDisableFlagName(ARMING_DISABLED_DSHOT_TELEM));
+    // the first of several reasons
+    EXPECT_STREQ("THROTTLE", getArmingDisableFlagName((armingDisableFlags_e)(ARMING_DISABLED_DSHOT_TELEM | ARMING_DISABLED_THROTTLE)));
+    EXPECT_STREQ("NONE", getArmingDisableFlagName((armingDisableFlags_e)0));
+    simulationMotorLinkReason = nullptr;
+}
+
+/*
  * Tests the time string formatting function with a series of precision settings and time values.
  */
 TEST_F(OsdTest, TestFormatTimeString)
@@ -1795,6 +1858,8 @@ extern "C" {
         *status = simulationMotorPowerStatus;
         return simulationMotorPowerStatusValid;
     }
+    bool motorLinkIsTestStand(void) { return simulationTestStand; }
+    const char *motorLinkGetNotReadyReason(void) { return simulationMotorLinkReason; }
     bool areMotorsRunning(void){ return true; }
     bool pidOsdAntiGravityActive(void) { return false; }
     bool failsafeIsActive(void) { return false; }

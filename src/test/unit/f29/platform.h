@@ -29,6 +29,7 @@
 #define USE_DSHOT
 #define USE_DSHOT_TELEMETRY
 #define ENABLE_MOTOR_POWER_STATUS 1
+#define USE_MOTOR_LINK
 
 #define F29_BASE(instance)              ((uint32_t)(uintptr_t)(instance))
 #define F29_DMA_CONTROLLER              2

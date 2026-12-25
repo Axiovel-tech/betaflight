@@ -39,5 +39,9 @@ void av32LinkSend(av32_if_cmd_t *command, uint32_t now);
 // sees a message just before it becomes the current one.
 bool av32LinkReceive(av32_if_status_t *status, uint32_t now, uint32_t maxAge);
 
-// Asks the other side for an action. The next message carries the request.
-void av32LinkRequest(uint16_t request);
+// Asks the other side for an action. All messages from the next one on carry the request
+// and its number, which the function returns. AV32_IF_REQ_NONE takes a request back.
+uint16_t av32LinkRequest(uint16_t request);
+
+// Copies the identity of the other side. Returns false if there is none.
+bool av32LinkGetIdent(av32_if_ident_t *ident);
