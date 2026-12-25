@@ -129,15 +129,18 @@ While the motor side is not ready, the OSD and the CLI command `status` show the
 
 | Text | Meaning |
 |---|---|
-| `NO ESC FW` | No motor control program |
+| `NO ESC FIRMWARE` | No motor control program. Its boot stage reports it, or there is no answer at all |
 | `ESC FW OLD`, `FC FW OLD` | The interface versions differ. This program is the older one |
-| `NO ESC LINK` | No good message for 2 ms |
+| `NO ESC LINK` | No good message for 2 ms, or `motor_pwm_protocol` is not a DShot protocol, or more than 4 motors |
 | `ESC UPDATE`, `ESC RESTART` | It is being updated, or it restarts |
-| `ESC SELFTEST` | Its test at the start failed |
+| `ESC SELF TEST` | Its start or its test at the start failed. `motor_link` also shows the step and the row, if it knows them |
+| `ESC HUNG: REPOWER` | It stopped responding, and all motors stay off until the next power cycle |
 | `ESC DRIVER` | A gate driver reports a fault |
 | `ESC RELEASE` | The programs are not a tested pair |
 | `ESC NO 3D` | The feature 3D is on |
 | `ESC WAITING` | Not ready for another reason, for example the first 100 ms after a start |
+
+Betaflight does not arm while there is a reason, whatever the settings are. MSP, OSD and CLI go on.
 
 ## Test stand
 

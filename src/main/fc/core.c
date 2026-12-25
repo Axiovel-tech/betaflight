@@ -47,6 +47,7 @@
 #include "drivers/dshot_command.h"
 #include "drivers/light_led.h"
 #include "drivers/motor.h"
+#include "drivers/motor_link.h"
 #include "drivers/sound_beeper.h"
 #include "drivers/system.h"
 #include "drivers/time.h"
@@ -501,7 +502,12 @@ if (crashFlipModeActive) {
 
 #ifdef USE_DSHOT_TELEMETRY
         // If Dshot Telemetry is enabled and any motor isn't providing telemetry, then disable arming
-        if (useDshotTelemetry && !isDshotTelemetryActive()) {
+        bool isTelemetryMissing = useDshotTelemetry && !isDshotTelemetryActive();
+#ifdef USE_MOTOR_LINK
+        // No setting may allow arming without the motor side, not even another motor protocol
+        isTelemetryMissing = isTelemetryMissing || motorLinkGetNotReadyReason();
+#endif
+        if (isTelemetryMissing) {
             setArmingDisabled(ARMING_DISABLED_DSHOT_TELEM);
         } else {
             unsetArmingDisabled(ARMING_DISABLED_DSHOT_TELEM);

@@ -448,11 +448,15 @@ const char *motorLinkGetNotReadyReason(void)
 {
     av32_if_ident_t ident;
 
-    if (!av32LinkIsInitialised() || isMotorControlReady()) {
+    // Without a DShot protocol, or with too many motors, this driver does not run
+    if (!av32LinkIsInitialised()) {
+        return "NO ESC LINK";
+    }
+    if (isMotorControlReady()) {
         return NULL;
     }
     if (!av32LinkGetIdent(&ident)) {
-        return "NO ESC FW";
+        return "NO ESC FIRMWARE";
     }
     if (ident.version != AV32_IF_VERSION) {
         return ident.version < AV32_IF_VERSION ? "ESC FW OLD" : "FC FW OLD";
@@ -462,14 +466,20 @@ const char *motorLinkGetNotReadyReason(void)
     }
     switch (status.state) {
     case AV32_IF_ST_NO_APP:
-        return "NO ESC FW";
+        return "NO ESC FIRMWARE";
     case AV32_IF_ST_UPDATING:
         return "ESC UPDATE";
     case AV32_IF_ST_RESTARTING:
         return "ESC RESTART";
+    case AV32_IF_ST_FAULT:
+        // It stopped responding, and only a power cycle starts it again
+        if (!status.faults) {
+            return "ESC HUNG: REPOWER";
+        }
+        break;
     }
     if (status.faults & AV32_IF_FAULT_SELFTEST) {
-        return "ESC SELFTEST";
+        return "ESC SELF TEST";
     }
     if (status.faults & AV32_IF_FAULT_DRIVERS) {
         return "ESC DRIVER";
@@ -493,6 +503,14 @@ static const char *getStateText(void)
     return status.state == AV32_IF_ST_ARMED ? "ARMED" : status.state == AV32_IF_ST_TEST ? "MOTOR TEST" : "READY";
 }
 
+// The step of the start that failed, as step * 100 + row. 0 if there is none.
+static unsigned getFailedStep(void)
+{
+    av32_if_ident_t ident;
+    const bool isFailed = statusValid && status.state == AV32_IF_ST_FAULT && (status.faults & AV32_IF_FAULT_SELFTEST);
+    return isFailed && av32LinkGetIdent(&ident) ? ident.failed_start : 0;
+}
+
 static void printIdent(char *text, const char *name, const volatile av32_if_ident_t *ident)
 {
     tfp_sprintf(text, "%s: interface %d, release %d, build %08x", name, (int)ident->version, (int)ident->release, (unsigned)ident->build);
@@ -504,11 +522,12 @@ bool motorLinkGetText(unsigned line, char text[MOTOR_LINK_TEXT_LENGTH])
     static const char * const answers[] = { "none", "waiting", "done", "no answer" };
 
     if (!av32LinkIsInitialised()) {
-        tfp_sprintf(text, "Not configured");
+        tfp_sprintf(text, "Not in use: needs a DSHOT protocol and at most %d motors", AV32_IF_MOTORS);
         return line == 0;
     }
 
     av32_if_ident_t ident;
+    const unsigned failedStep = getFailedStep();
     switch (line) {
     case 0:
         printIdent(text, "FC", &motorLinkCommandBox()->ident);
@@ -521,7 +540,11 @@ bool motorLinkGetText(unsigned line, char text[MOTOR_LINK_TEXT_LENGTH])
         }
         return true;
     case 2:
-        tfp_sprintf(text, "State: %s", getStateText());
+        if (failedStep) {
+            tfp_sprintf(text, "State: %s, step %d, row %d", getStateText(), failedStep / 100, failedStep % 100);
+        } else {
+            tfp_sprintf(text, "State: %s", getStateText());
+        }
         return true;
     case 3:
         if (statusValid) {

@@ -1394,8 +1394,8 @@ TEST_F(OsdTest, TestElementWarningsTestStand)
 TEST_F(OsdTest, TestArmingDisabledByTheMotorSide)
 {
     EXPECT_STREQ("DSHOT_TELEM", getArmingDisableFlagName(ARMING_DISABLED_DSHOT_TELEM));
-    simulationMotorLinkReason = "NO ESC FW";
-    EXPECT_STREQ("NO ESC FW", getArmingDisableFlagName(ARMING_DISABLED_DSHOT_TELEM));
+    simulationMotorLinkReason = "NO ESC FIRMWARE";
+    EXPECT_STREQ("NO ESC FIRMWARE", getArmingDisableFlagName(ARMING_DISABLED_DSHOT_TELEM));
     // the first of several reasons
     EXPECT_STREQ("THROTTLE", getArmingDisableFlagName((armingDisableFlags_e)(ARMING_DISABLED_DSHOT_TELEM | ARMING_DISABLED_THROTTLE)));
     EXPECT_STREQ("NONE", getArmingDisableFlagName((armingDisableFlags_e)0));

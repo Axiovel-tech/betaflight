@@ -56,7 +56,7 @@ FLAG_REVERSE_SHIFT = 8      # one bit for each motor
 REQUEST_NONE, REQUEST_RESTART, REQUEST_SAVE = 0, 1, 2
 FAULT_SELFTEST = 8
 BUILD = 0x00C0FFEE
-WAITING, WRONG_VERSION, DISARMED, READY, ARMED, FAULT = 0, 1, 3, 4, 5, 10
+WAITING, WRONG_VERSION, NO_APP, DISARMED, READY, ARMED, FAULT = 0, 1, 2, 3, 4, 5, 10
 WARN_HEAT, WARN_LAND = 0x08, 0x10
 VALUE_SCALE = 16
 MIN_THROTTLE = 48
@@ -93,7 +93,7 @@ class MotorSide:
         self.memory = memory
         self.running = False
         self.corrupt = False
-        self.fault = False
+        self.stuck = None       # (state, faults) of a motor side that could not start
         self.warnings = self.heat = self.limit_cause = 0
         self.answers_requests = True
         self.request_done = 0
@@ -113,6 +113,9 @@ class MotorSide:
         self.running = True
         self.memory[STATUS_OFFSET:STATUS_OFFSET + IDENT.size] = IDENT.pack(MAGIC, version, 0, BUILD, epoch, 2, 0, 0)
         self.version = version
+
+    def set_failed_step(self, step):
+        struct.pack_into("<I", self.memory, STATUS_OFFSET + IDENT.size - 8, step)
 
     def new_challenge(self):
         self.challenge = zlib.crc32(struct.pack("<2I", self.epoch, self.sequence)) | 1
@@ -156,13 +159,13 @@ class MotorSide:
                 self.zero_since = None
             elif self.zero_since is None:
                 self.zero_since = now
-            if self.fault:
-                self.state = FAULT
+            if self.stuck:
+                self.state = self.stuck[0]
             elif self.state == ARMED and not flags & FLAG_ARMED:
                 self.state = DISARMED
             elif self.state == READY and flags & FLAG_ARMED and token == self.challenge:
                 self.state = ARMED
-            elif self.state in (DISARMED, FAULT):
+            elif self.state in (DISARMED, FAULT, NO_APP):
                 is_ready = self.zero_since is not None and now - self.zero_since >= HANDSHAKE_TIME
                 self.state = READY if is_ready else DISARMED
         if self.last_good is not None and now - self.last_good > COMMAND_TIMEOUT and self.state in (READY, ARMED):
@@ -181,7 +184,7 @@ class MotorSide:
         self.follow(now)
 
         self.sequence += 1
-        fields = [self.epoch, self.sequence, now & 0xFFFFFFFF, self.state, FAULT_SELFTEST if self.fault else 0, self.challenge,
+        fields = [self.epoch, self.sequence, now & 0xFFFFFFFF, self.state, self.stuck[1] if self.stuck else 0, self.challenge,
                   self.last_sequence or 0, 2480, 0, self.limit, self.limit_cause, self.request_done, 0, self.heat,
                   self.warnings]
         for rpm in self.rpm:
@@ -479,7 +482,7 @@ def osd_warnings(sim):
 def absent(sim):
     sim.start_sitl()
     sim.run_to(ARM_S)
-    sim.expect_refusal("absent", "NO ESC FW")
+    sim.expect_refusal("absent", "NO ESC FIRMWARE")
     sim.side.start(1)
     sim.expect_arming("absent, then started")
 
@@ -495,13 +498,44 @@ def wrong_version(sim):
 
 
 def not_ready(sim):
-    sim.side.fault = True
+    """The motor side could not start. MSP, OSD and CLI work and name the reason, and Betaflight does not arm."""
+    states = (((FAULT, FAULT_SELFTEST), 1203, "ESC SELF TEST", "ESC SELF TEST, step 12, row 3"),
+              ((FAULT, 0), 0, "ESC HUNG: REPOWER", "ESC HUNG: REPOWER"),
+              ((NO_APP, 0), 0, "NO ESC FIRMWARE", "NO ESC FIRMWARE"))
+
+    def enter(stuck, step):
+        sim.arm_switch = False
+        sim.side.stuck = stuck
+        sim.side.set_failed_step(step)
+        sim.run(0.3)
+
+    # The driver needs the telemetry, so this setting must have no effect
+    sim.configure("set dshot_bidir = OFF\n")
     sim.side.start(1)
     sim.start_sitl()
     sim.run_to(ARM_S)
-    sim.expect_refusal("not ready", "ESC SELFTEST")
-    sim.side.fault = False
+    for stuck, step, reason, _ in states:
+        enter(stuck, step)
+        sim.expect_refusal(reason, reason)
+    enter(None, 0)
     sim.expect_arming("not ready, then ready")
+    enter(None, 0)
+    sim.cli("#")
+    for stuck, step, reason, state in states:
+        enter(stuck, step)
+        expect_text(sim.cli("motor_link"), f"State: {state}\r\n", f"Faults: {stuck[1]:#06x}")
+        expect_text(sim.cli("status"), f"Arming disable flags: CLI {reason}")
+
+
+def other_protocol(sim):
+    """Without a DShot protocol the motor driver does not run. Betaflight must not arm then, even if the motor side is ready."""
+    sim.configure("set motor_pwm_protocol = ONESHOT125\n")
+    sim.side.start(1)
+    sim.start_sitl()
+    sim.run_to(ARM_S)
+    sim.expect_refusal("other protocol", "NO ESC LINK")
+    sim.cli("#")
+    expect_text(sim.cli("motor_link"), "Not in use: needs a DSHOT protocol")
 
 
 def stopped(sim):
@@ -666,10 +700,6 @@ def cli_command(sim):
     check(sim.side.requests == [REQUEST_SAVE, REQUEST_RESTART], f"the motor side got the requests {sim.side.requests}")
 
     expect_text(sim.cli("motor_link nonsense"), "PARSING FAILED")
-    sim.side.fault = True
-    sim.run(0.1)
-    expect_text(sim.cli("motor_link"), "State: ESC SELFTEST", "Faults: 0x0008")
-    expect_text(sim.cli("status"), "Arming disable flags: CLI ESC SELFTEST")
 
 
 def test_stand(sim):
@@ -708,7 +738,7 @@ def test_stand(sim):
     check("TEST STAND" not in sim.osd, "the OSD shows an old test stand flag")
 
 
-SCENARIOS = (good, osd_warnings, absent, wrong_version, not_ready, stopped, restarted, corrupt, lost_in_flight,
+SCENARIOS = (good, osd_warnings, absent, wrong_version, not_ready, other_protocol, stopped, restarted, corrupt, lost_in_flight,
              sitl_restarted, direction, cli_command, test_stand)
 
 

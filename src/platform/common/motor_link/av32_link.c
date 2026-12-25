@@ -130,9 +130,9 @@ void av32LinkInit(av32_if_cmd_box_t *command, const av32_if_status_box_t *status
     ident->build = getBuild();
     ident->epoch = epoch;
     ident->state = AV32_IF_RUNNING;
-    ident->reserved[0] = 0;
-    ident->reserved[1] = 0;
-    motorLinkBarrierAt(&ident->reserved[1]);
+    ident->failed_start = 0;
+    ident->reserved = 0;
+    motorLinkBarrierAt(&ident->reserved);
     ident->magic = AV32_IF_MAGIC;
     motorLinkBarrierAt(&ident->magic);
 }

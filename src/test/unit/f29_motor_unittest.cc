@@ -156,6 +156,18 @@ protected:
         return isLine ? buffer : "";
     }
 
+    // Whatever Betaflight asks for: no telemetry, a reason, and only zeros in the messages
+    void expectNoArming()
+    {
+        for (const bool is3d : { true, false }) {
+            is3dMode = is3d;
+            const av32_if_cmd_t command = runLoop(0);
+            EXPECT_TRUE(telemetryCleaned);
+            EXPECT_NE(nullptr, motorLinkGetNotReadyReason());
+            EXPECT_FALSE(command.flags & (AV32_IF_ARMED | AV32_IF_TEST));
+        }
+    }
+
     void expectMotorsOff()
     {
         const av32_if_cmd_t command = runLoop(1000);
@@ -378,7 +390,8 @@ TEST_F(F29Motor, ReasonWhyItDoesNotArm)
         writer.send(status);
         runLoop(0);
         const char *result = motorLinkGetNotReadyReason();
-        EXPECT_TRUE(!result || strlen(result) <= 12) << result;     // OSD_WARNINGS_PREFFERED_SIZE
+        EXPECT_TRUE(!result || strlen(result) <= 18) << result;     // from the default position to the edge of a 30-column OSD
+        EXPECT_EQ(result != nullptr, telemetryCleaned);             // Betaflight does not arm without telemetry
         return std::string(result ? result : "");
     };
 
@@ -386,10 +399,12 @@ TEST_F(F29Motor, ReasonWhyItDoesNotArm)
         EXPECT_EQ("", reason(state, AV32_IF_FAULT_DRIVERS | AV32_IF_FAULT_RELEASE));
     }
     EXPECT_EQ("ESC WAITING", reason(AV32_IF_ST_DISARMED));
-    EXPECT_EQ("NO ESC FW", reason(AV32_IF_ST_NO_APP));
+    EXPECT_EQ("NO ESC FIRMWARE", reason(AV32_IF_ST_NO_APP));
     EXPECT_EQ("ESC UPDATE", reason(AV32_IF_ST_UPDATING));
     EXPECT_EQ("ESC RESTART", reason(AV32_IF_ST_RESTARTING));
-    EXPECT_EQ("ESC SELFTEST", reason(AV32_IF_ST_FAULT, AV32_IF_FAULT_SELFTEST));
+    EXPECT_EQ("ESC SELF TEST", reason(AV32_IF_ST_FAULT, AV32_IF_FAULT_SELFTEST));
+    EXPECT_EQ("ESC HUNG: REPOWER", reason(AV32_IF_ST_FAULT));
+    EXPECT_EQ("ESC DRIVER", reason(AV32_IF_ST_FAULT, AV32_IF_FAULT_DRIVERS));
     EXPECT_EQ("ESC DRIVER", reason(AV32_IF_ST_DISARMED, AV32_IF_FAULT_DRIVERS));
 
     // A development build has release 0 and does not refuse
@@ -415,7 +430,7 @@ TEST_F(F29Motor, ReasonWhyItDoesNotArm)
 
     memset(testStatusBox, 0, sizeof(testStatusBox));
     runLoop(0);
-    EXPECT_STREQ("NO ESC FW", motorLinkGetNotReadyReason());
+    EXPECT_STREQ("NO ESC FIRMWARE", motorLinkGetNotReadyReason());
 }
 
 TEST_F(F29Motor, TextForTheUser)
@@ -442,10 +457,31 @@ TEST_F(F29Motor, TextForTheUser)
     memset(testStatusBox, 0, sizeof(testStatusBox));
     runLoop(0);
     EXPECT_EQ("ESC: no program", text(1));
-    EXPECT_EQ("State: NO ESC FW", text(2));
+    EXPECT_EQ("State: NO ESC FIRMWARE", text(2));
     EXPECT_EQ("Faults: unknown", text(3));
     motorLinkGetVersion(version);
     EXPECT_STREQ("NONE", version);
+}
+
+TEST_F(F29Motor, FailedStartForTheUser)
+{
+    const auto state = [this](uint16_t value, uint16_t faults, uint32_t step) {
+        statusBox->ident.failed_start = step;
+        av32_if_status_t status = makeStatus();
+        status.state = value;
+        status.faults = faults;
+        writer.send(status);
+        expectNoArming();
+        return text(2);
+    };
+
+    EXPECT_EQ("State: ESC SELF TEST, step 12, row 3", state(AV32_IF_ST_FAULT, AV32_IF_FAULT_SELFTEST, 1203));
+    EXPECT_EQ("State: ESC SELF TEST, step 14, row 0", state(AV32_IF_ST_FAULT, AV32_IF_FAULT_SELFTEST | AV32_IF_FAULT_DRIVERS, 1400));
+    EXPECT_EQ("State: ESC SELF TEST", state(AV32_IF_ST_FAULT, AV32_IF_FAULT_SELFTEST, 0));
+    // The step has no meaning in the other states
+    EXPECT_EQ("State: ESC HUNG: REPOWER", state(AV32_IF_ST_FAULT, 0, 1203));
+    EXPECT_EQ("State: NO ESC FIRMWARE", state(AV32_IF_ST_NO_APP, 0, 1203));
+    EXPECT_EQ("State: READY", (writer.send(makeStatus()), runLoop(0), text(2)));
 }
 
 // The motor side, reduced to the rules for a disarmed craft: "ready" after 100 ms of good frames with all values zero and the right

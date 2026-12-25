@@ -74,7 +74,8 @@
 #define AV32_IF_ST_FAILSAFE   7u
 #define AV32_IF_ST_RESTARTING 8u
 #define AV32_IF_ST_UPDATING   9u
-#define AV32_IF_ST_FAULT      10u
+#define AV32_IF_ST_FAULT      10u /* the bits in `faults` say why. Without a bit: AV32 hung,
+                                   * switch the power off and on */
 
 /* av32_if_status_t.faults */
 #define AV32_IF_FAULT_LINK     0x0001u /* no good command for 2 ms or more */
@@ -112,7 +113,8 @@ typedef struct {
     uint32_t build;        /* first 32 bits of the commit id */
     uint32_t epoch;        /* new value at every start */
     uint32_t state;
-    uint32_t reserved[2];
+    uint32_t failed_start; /* motor side: start step that failed x 100 + row; 0: none */
+    uint32_t reserved;
 } av32_if_ident_t;
 
 typedef struct {
@@ -178,6 +180,7 @@ typedef struct {
 } av32_if_status_box_t;
 
 _Static_assert(sizeof(av32_if_ident_t) == 32, "identity layout");
+_Static_assert(offsetof(av32_if_ident_t, failed_start) == 24, "identity step");
 _Static_assert(sizeof(av32_if_cmd_t) == 44, "command layout");
 _Static_assert(sizeof(av32_if_status_t) == 124, "status layout");
 _Static_assert(sizeof(av32_if_cmd_box_t) == 128, "command box");

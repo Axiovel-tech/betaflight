@@ -44,6 +44,7 @@ bool motorLinkSetTestStand(bool enable);
 bool motorLinkIsTestStand(void);
 
 // Why the motor side does not let the craft arm, short enough for the OSD. NULL if it is ready.
+// Betaflight never arms while there is a reason.
 const char *motorLinkGetNotReadyReason(void);
 
 // Lines of text for the CLI, from line 0. Returns false after the last line.
