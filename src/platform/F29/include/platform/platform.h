@@ -68,8 +68,8 @@ typedef struct { uint32_t reg; } TIM_ICInitTypeDef;
 // PA0 is GPIO0, PB0 is GPIO32 and PG31 is GPIO223.
 #define DEFIO_PORT_PINS                 32
 
-// CPU1 owns the pin multiplexer and the pad settings. The mode values below only
-// satisfy the shared code; IOConfigGPIO() does not write them to the hardware.
+// CPU1 owns the pin multiplexer and the pad settings. IOConfigGPIO() uses only the
+// mode: 1 and 2 are outputs. The rest of these values only satisfies the shared code.
 #define IO_CONFIG(mode, speed, pupd)    ((mode) | ((speed) << 2) | ((pupd) << 5))
 #define IOCFG_OUT_PP                    IO_CONFIG(1, 0, 0)
 #define IOCFG_OUT_OD                    IO_CONFIG(2, 0, 0)

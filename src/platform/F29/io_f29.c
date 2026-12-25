@@ -114,12 +114,18 @@ void IOToggle(IO_t io)
     }
 }
 
-// CPU1 owns the direction, the multiplexer and the pad settings of each pin, and
-// decides which pins CPU3 can write. This port only reads and writes pin levels.
+// CPU1 owns the multiplexer and the pad settings of each pin, and decides which pins
+// CPU3 can write. It also sets the direction. The manual does not agree with itself if
+// the direction then belongs to the CPU that writes the pin (TRM SPRUJ79C 14.12.2.11,
+// summary and field table). So write it for outputs here too, which is right in both
+// cases. Inputs keep the direction that CPU1 gave them.
 void IOConfigGPIO(IO_t io, ioConfig_t cfg)
 {
-    UNUSED(io);
-    UNUSED(cfg);
+    const ioRec_t *rec = io;
+    const unsigned mode = cfg & 3;      // see IO_CONFIG()
+    if (rec && (mode == 1 || mode == 2)) {
+        portRegisters(rec)[GPIO_GPxDIR_INDEX] |= 1U << rec->pin;
+    }
 }
 
 IO_t IOGetByTag(ioTag_t tag)

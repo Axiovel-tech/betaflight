@@ -1181,6 +1181,16 @@ um32_adc_unittest_INCLUDE_DIRS := \
         $(TEST_DIR)/um32_adc \
         ../platform/common/stm32
 
+f29_io_unittest_SRC := \
+            $(TEST_DIR)/f29_io_test.c
+
+f29_io_unittest_INCLUDE_DIRS := \
+            $(TEST_DIR)/f29 \
+            ../platform/F29
+
+f29_io_unittest_DEFINES := \
+            DEFIO_PORT_PINS=32
+
 f29_led_strip_unittest_SRC := \
             $(TEST_DIR)/f29_led_strip_test.c
 

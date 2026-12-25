@@ -43,6 +43,8 @@ Pins: `PA0` is GPIO0, `PB0` is GPIO32, `PG31` is GPIO223. GPIO224 and above have
   them, and CPU3 starts their clocks itself: each CPU has its own clock gates (TRM 2.6.3.3). Do this before
   each start of CPU3, and leave its `PCLKCR` registers unlocked.
 - Set direction, multiplexer, pull-up, qualification and inversion of all pins. Let CPU3 write its outputs.
+  CPU3 writes the direction of its outputs again, because the manual does not say clearly to which CPU that
+  register belongs. So CPU1 must not change a direction after it has started CPU3.
 - Connect the pins of the external interrupts with the input crossbar.
 - Give CPU3 one RTDMA controller, with access to CDA RAM and to the SPI ports. For RTDMA2, first switch off the
   lockstep of the two controllers, which is on after a reset (TRM 12.9.1.1).
@@ -116,7 +118,7 @@ Betaflight does not arm in the first 3 s, and an arm switch that is on too early
 |---|---|
 | I2C | Stub. Each transfer fails, so the sensor is "not found" |
 | PWM, OneShot, Multishot, brushed motors | Stub. Betaflight uses its null motor device |
-| Pin configuration, unused pins, debug pins | Does nothing: CPU1 owns the pins |
+| Pin configuration, unused pins, debug pins | Only the direction of outputs is written: CPU1 owns the pins |
 | Pin inversion of a UART | Does nothing: CPU1 owns the pins |
 | Single-wire UART | The port does not open |
 | Unique device ID | Reads as 0 |
