@@ -59,8 +59,10 @@ struct CpuReset {};
 // work with each combination.
 struct Unknowns {
     // SPI to RTDMA: 37.2.4 only says that the trigger is generated "when TXFFST is less
-    // than TXFFIL". 12.5 knows both edge and level triggers.
-    bool spiTriggerIsLevel = false;
+    // than TXFFIL". 12.5 knows both edge and level triggers. It does not say if a level
+    // also sets PERINTFLG. If it does, the flag is set again as soon as the start of a
+    // burst has cleared it.
+    enum Trigger { EDGE, LEVEL, LATCHED_LEVEL } spiTrigger = EDGE;
     // 37.2.4 says "less than", the SPIFFTX register and 37.3.8.1 say "less or equal"
     bool spiTriggerAtLevel = true;
     // UART_GLB_INT_FLG (35.5.2.15): is it set again at once if an event is still active
@@ -142,10 +144,12 @@ private:
     struct Channel {
         uint32_t reg[0x60 / 4];
         bool run, burst, transfer, flag, overflow;
+        uint64_t runEnd;                    // RUNSTS can still be 1 until then
         unsigned burstLeft, transferLeft;
         uint32_t source, destination;
     };
-    bool isTriggered(const Channel &channel) const;
+    bool isLevelActive(const Channel &channel) const;
+    void latchLevel(Channel &channel);
     void startBurst(Channel &channel);
 
     Channel channels[10];

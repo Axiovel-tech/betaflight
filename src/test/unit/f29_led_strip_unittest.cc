@@ -111,7 +111,7 @@ TEST_P(F29LedStrip, SignalHasTheColoursAndTheTimingOfTheDataSheets)
     ws2811LedDataTransferInProgress = true;
     ws2811LedStripStartTransfer();
     ASSERT_TRUE(dmaStarted);
-    ASSERT_EQ(8u, dmaBurstWords);
+    ASSERT_EQ(4u, dmaBurstWords);
     sent.insert(sent.end(), dmaSource, dmaSource + dmaBursts * dmaBurstWords);
     dmaCallback(&descriptor);
     EXPECT_FALSE(ws2811LedDataTransferInProgress);

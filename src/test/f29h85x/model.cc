@@ -53,6 +53,7 @@ namespace {
 // Estimates. A peripheral is behind a bridge, so it is slower than memory.
 constexpr unsigned CYCLES_PER_REGISTER_ACCESS = 4;
 constexpr unsigned CYCLES_PER_INTERRUPT = 30;
+constexpr unsigned CYCLES_UNTIL_RUNSTS = 10;
 
 constexpr uint32_t SPI_SPACING = SPIB_BASE - SPIA_BASE;
 constexpr uint32_t UART_SPACING = UARTB_BASE - UARTA_BASE;
@@ -284,14 +285,18 @@ void Dma::reset(void)
     last = -1;
 }
 
-bool Dma::isTriggered(const Channel &channel) const
+bool Dma::isLevelActive(const Channel &channel) const
 {
-    if (channel.flag) {
-        return true;
-    }
     const uint32_t mode = channel.reg[RTDMA_O_MODE / 4];
     const auto level = levels.find(mode & RTDMA_MODE_PERINTSEL_M);
-    return model->unknowns.spiTriggerIsLevel && (mode & RTDMA_MODE_PERINTE) && level != levels.end() && level->second;
+    return model->unknowns.spiTrigger != Unknowns::EDGE && (mode & RTDMA_MODE_PERINTE) && level != levels.end() && level->second;
+}
+
+void Dma::latchLevel(Channel &channel)
+{
+    if (model->unknowns.spiTrigger == Unknowns::LATCHED_LEVEL && isLevelActive(channel)) {
+        channel.flag = true;
+    }
 }
 
 void Dma::trigger(unsigned source, bool level)
@@ -300,7 +305,7 @@ void Dma::trigger(unsigned source, bool level)
     levels[source] = level;
 
     // 12.5, note: a level trigger only counts after the last write of the burst before
-    if (rising && !model->unknowns.spiTriggerIsLevel) {
+    if (rising && model->unknowns.spiTrigger == Unknowns::EDGE) {
         for (Channel &channel : channels) {
             const uint32_t mode = channel.reg[RTDMA_O_MODE / 4];
             if ((mode & RTDMA_MODE_PERINTE) && (mode & RTDMA_MODE_PERINTSEL_M) == source) {
@@ -313,6 +318,9 @@ void Dma::trigger(unsigned source, bool level)
             }
         }
     }
+    for (Channel &channel : channels) {
+        latchLevel(channel);
+    }
     arbitrate();
 }
 
@@ -322,7 +330,7 @@ void Dma::arbitrate(void)
     for (int i = 1; active < 0 && i <= 10; i++) {
         const int candidate = (last + i) % 10;
         Channel &channel = channels[candidate];
-        if (channel.run && (channel.burst || isTriggered(channel))) {
+        if (channel.run && (channel.burst || channel.flag || isLevelActive(channel))) {
             active = last = candidate;
             // 12.5: 3 to 4 cycles for the first word, one more between channels
             wordTime = model->now + model->dma.latency + 5;
@@ -347,6 +355,7 @@ void Dma::startBurst(Channel &channel)
     }
 
     channel.flag = false;
+    latchLevel(channel);
     if (!channel.transfer) {
         // The state diagram, figure 12-2: the shadow addresses are copied here
         channel.transfer = true;
@@ -409,8 +418,10 @@ void Dma::event(void)
     channel.source += step(RTDMA_O_SRC_TRANSFER_STEP);
     channel.destination += step(RTDMA_O_DST_TRANSFER_STEP);
     if (--channel.transferLeft == 0) {
+        // Figure 12-2: the interrupt comes before RUNSTS = 0. It does not say how long before.
         channel.transfer = false;
         channel.run = false;
+        channel.runEnd = model->now + CYCLES_UNTIL_RUNSTS;
         const uint32_t mode = channel.reg[RTDMA_O_MODE / 4];
         if (mode & RTDMA_MODE_CHINTE) {
             if (!(mode & RTDMA_MODE_CHINTMODE)) {
@@ -429,7 +440,7 @@ uint32_t Dma::read(uint32_t offset, unsigned size)
     const uint32_t reg = offset % DMA_SPACING;
 
     if (reg == RTDMA_O_CONTROL) {
-        return (channel.run ? RTDMA_CONTROL_RUNSTS : 0) | (channel.burst ? RTDMA_CONTROL_BURSTSTS : 0)
+        return (channel.run || model->now < channel.runEnd ? RTDMA_CONTROL_RUNSTS : 0) | (channel.burst ? RTDMA_CONTROL_BURSTSTS : 0)
             | (channel.transfer ? RTDMA_CONTROL_TRANSFERSTS : 0) | (channel.flag ? RTDMA_CONTROL_PERINTFLG : 0)
             | (channel.overflow ? RTDMA_CONTROL_OVRFLG : 0);
     }
@@ -449,6 +460,7 @@ void Dma::write(uint32_t offset, uint32_t value, unsigned size)
         // Table 12-45
         if (value & RTDMA_CONTROL_SOFTRESET) {
             channel.run = channel.burst = channel.transfer = false;
+            channel.runEnd = 0;
             if (active == (int)(offset / DMA_SPACING)) {
                 active = -1;
             }
@@ -490,6 +502,7 @@ void Dma::write(uint32_t offset, uint32_t value, unsigned size)
     default:
         model->fail("write to an unknown DMA register");
     }
+    latchLevel(channel);
     arbitrate();
 }
 

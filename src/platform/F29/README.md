@@ -84,15 +84,17 @@ gyro read by up to 88 us (in the model). No sample is lost at 8 kHz.
 
 ## Open questions for the hardware
 
-The TRM does not answer these. The drivers work with each answer in the model.
+The TRM does not answer these. The tests run with each answer to the first five questions. For the last one, the
+model has an estimate.
 
 | Question | Shortest test |
 |---|---|
-| Is the DMA trigger of the SPI FIFO a level or an edge? | Set up a transmit channel while the FIFO is already below its level. Does it start? |
+| Is the DMA trigger of the SPI FIFO a level or an edge? Does a level also set `PERINTFLG`? | Clear the flag and start a transmit channel while the FIFO is already below its level. Does it start, and is the flag set after the first burst? |
 | Does the transmit trigger come at the level, or below it? | Level 1 and exactly one word in the FIFO, at a slow SPI clock. Does the DMA run before this word leaves the FIFO? |
 | Does a UART event from before the clear of `UART_GLB_INT_FLG` give an interrupt? | Loop-back: let a receive event come in the handler of a transmit event, clear only the flag, and return |
 | Does a reset of CPU3 alone reset its SPI, UART and RTDMA? | Reset CPU3 in a long transfer and read `SPIBRR` before the first setup |
 | Do wrong check bits in `WDCR` reset while the watchdog is off? | Write 0 with `WDDIS` set |
+| Is `RUNSTS` 0 when the handler of the SPI receive DMA reads it? It must be, or the bus stops. TRM figure 12-2 clears it after the interrupt | Count the handler calls that read 1, in 100,000 transfers without an abort |
 
 ## Memory barrier
 

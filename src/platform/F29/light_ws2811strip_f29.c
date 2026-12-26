@@ -64,13 +64,14 @@
 #define LED_WORDS_PER_BYTE          2
 #define LED_MAX_BYTES               4           // GRBW
 
-// As in bus_spi_f29.c: works with a level and with an edge as the DMA trigger. One word of
-// 5.3 us is still in the FIFO when the trigger comes.
+// As in bus_spi_f29.c: works with each kind of DMA trigger. The port still sends a word of
+// 5.3 us when the trigger comes.
 #define DMA_TX_LEVEL                SPI_FIFO_TX1
-#define DMA_BURST_WORDS             8
+#define DMA_PREFILL_WORDS           8
+#define DMA_BURST_WORDS             4
 
 // The WS2812C-2020 needs more than 280 us low as the end of a frame. At 3.03 MHz a word
-// is 5.3 us, so 57 words are enough. Up to 7 of the 64 go to complete the last burst.
+// is 5.3 us, so 57 words are enough. Up to 3 of the 64 go to complete the last burst.
 #define LED_RESET_WORDS             64
 
 #define LED_BUFFER_WORDS            (WS2811_LED_STRIP_LENGTH * LED_MAX_BYTES * LED_WORDS_PER_BYTE + LED_RESET_WORDS)
@@ -127,6 +128,8 @@ bool ws2811LedStripHardwareInit(void)
     const uint32_t divider = SystemCoreClock / LED_SPI_CLOCK_HZ;
     f29SpiStart(device);
     SPI_setConfig(ledSpiBase, SystemCoreClock, SPI_PROT_POL0PHA1, SPI_MODE_CONTROLLER, SystemCoreClock / divider, 16);
+    // Nothing reads the receive FIFO, and its overflow has no effect
+    SPI_setFIFOInterruptLevel(ledSpiBase, DMA_TX_LEVEL, SPI_FIFO_RX16);
     SPI_enableModule(ledSpiBase);
 
     DMA_configMode(ledDmaChannel, f29SpiTxTrigger(device), DMA_CFG_ONESHOT_DISABLE | DMA_CFG_CONTINUOUS_DISABLE | DMA_CFG_SIZE_16BIT);
@@ -169,24 +172,19 @@ void ws2811LedStripStartTransfer(void)
 {
     const unsigned byteCount = ledFormat == LED_GRBW ? 4 : 3;
     const unsigned ledWords = WS2811_LED_STRIP_LENGTH * byteCount * LED_WORDS_PER_BYTE;
-    const unsigned burstCount = (ledWords + LED_RESET_WORDS) / DMA_BURST_WORDS;
+    const unsigned burstCount = (ledWords + LED_RESET_WORDS - DMA_PREFILL_WORDS) / DMA_BURST_WORDS;
 
     f29MemoryBarrierAt((const volatile uint32_t *)&ledBuffer[ledWords - 2]);
 
-    // Nothing reads the receive FIFO, and its overflow has no effect. The first burst
-    // comes from the CPU. No interrupt may come in between, for the same reasons as in
-    // spiInternalStartDMA().
+    // No interrupt may come in between, for the same reasons as in spiInternalStartDMA()
     ATOMIC_BLOCK(NVIC_PRIO_MAX) {
-        SPI_setFIFOInterruptLevel(ledSpiBase, SPI_FIFO_TX0, SPI_FIFO_RX16);
-        for (unsigned i = 0; i < DMA_BURST_WORDS; i++) {
+        DMA_configAddresses(ledDmaChannel, (const void *)(uintptr_t)(ledSpiBase + SPI_O_TXBUF), &ledBuffer[DMA_PREFILL_WORDS]);
+        DMA_configTransfer(ledDmaChannel, burstCount, sizeof(uint16_t), 0);
+        for (unsigned i = 0; i < DMA_PREFILL_WORDS; i++) {
             SPI_writeDataNonBlocking(ledSpiBase, ledBuffer[i]);
         }
-
-        DMA_configAddresses(ledDmaChannel, (const void *)(uintptr_t)(ledSpiBase + SPI_O_TXBUF), &ledBuffer[DMA_BURST_WORDS]);
-        DMA_configTransfer(ledDmaChannel, burstCount - 1, sizeof(uint16_t), 0);
         DMA_clearTriggerFlag(ledDmaChannel);
         DMA_startChannel(ledDmaChannel);
-        SPI_setFIFOInterruptLevel(ledSpiBase, DMA_TX_LEVEL, SPI_FIFO_RX16);
     }
 }
 

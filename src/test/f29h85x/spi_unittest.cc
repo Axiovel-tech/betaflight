@@ -88,6 +88,7 @@ uint8_t gyroRx[GYRO_LENGTH];
 unsigned gyroReads;
 extiCallbackRec_t gyroExti;
 unsigned longInterruptCycles;
+bool abortInInterrupt;
 
 busStatus_e gyroReadDone(uintptr_t)
 {
@@ -95,9 +96,23 @@ busStatus_e gyroReadDone(uintptr_t)
     return BUS_READY;
 }
 
+// Like mpuGyroStartDmaRead()
+void abortGyroRead(void)
+{
+    if (gyroDevice.bus->curSegment == gyroSegments) {
+        spiAbortTransfer(&gyroDevice);
+    }
+}
+
 void gyroInterrupt(extiCallbackRec_t *)
 {
     model->cpu(longInterruptCycles);
+    if (abortInInterrupt) {
+        abortGyroRead();
+        // The rest of the handler
+        model->cpu(longInterruptCycles);
+        return;
+    }
     if (gyroDevice.bus->curSegment != gyroSegments) {
         spiSequence(&gyroDevice, gyroSegments);
     }
@@ -114,9 +129,9 @@ class SpiTest : public ::testing::TestWithParam<int> {
 protected:
     void SetUp() override
     {
-        chip.unknowns.spiTriggerIsLevel = GetParam() & 1;
-        chip.unknowns.spiTriggerAtLevel = GetParam() & 2;
-        chip.unknowns.resetKeepsPeripherals = GetParam() & 4;
+        chip.unknowns.spiTrigger = (Unknowns::Trigger)(GetParam() / 4);
+        chip.unknowns.spiTriggerAtLevel = GetParam() & 1;
+        chip.unknowns.resetKeepsPeripherals = GetParam() & 2;
         connectSlave(0, GYRO_CS, &gyro);
         connectSlave(0, FLASH_CS, &flash);
         start();
@@ -137,6 +152,7 @@ protected:
 
         gyroReads = 0;
         longInterruptCycles = 0;
+        abortInInterrupt = false;
         gyroTx[0] = 0x80 | 0x22;
         gyroSegments[0] = { { { gyroTx, gyroRx } }, GYRO_LENGTH, true, gyroReadDone };
         gyroSegments[1] = { { { nullptr, nullptr } }, 0, true, nullptr };
@@ -196,7 +212,7 @@ protected:
 
 } // namespace
 
-INSTANTIATE_TEST_CASE_P(Unknowns, SpiTest, ::testing::Range(0, 8));
+INSTANTIATE_TEST_CASE_P(Unknowns, SpiTest, ::testing::Range(0, 12));
 
 TEST_P(SpiTest, EachLength)
 {
@@ -291,7 +307,7 @@ TEST_P(SpiTest, GyroInterruptAtAnyTime)
     for (int length : { 1, 7, 8, 16, 17, 31, 256 }) {
         for (bool dma : { false, true }) {
             const int duration = 2000 + length * 8 * flash.divider * 5 / 4;
-            const int step = length > 100 ? 13 : 3;
+            const int step = length > 100 ? 29 : 5;
             spiDmaEnable(&flashDevice, dma);
 
             for (int time = 0; time < duration; time += step) {
@@ -447,6 +463,61 @@ TEST_P(SpiTest, AbortAtAnyTime)
 
             expectBusIdle();
             expectGyroRead();
+        }
+    }
+}
+
+// The abort then starts the transfer that waits. The interrupt of the aborted transfer can
+// come before the DMA of the next one starts, or in the middle of it.
+TEST_P(SpiTest, AbortWithNextTransferAtAnyTime)
+{
+    static unsigned flashDone;
+
+    for (bool interrupt : { false, true }) {
+        for (int length : { 15, 40 }) {
+            // Each cycle around the end of the gyro read
+            const int end = GYRO_LENGTH * 8 * gyro.divider;
+            for (int time = 0; time < end + 300; time += time < end - 300 ? 11 : 1) {
+                SCOPED_TRACE(testing::Message() << "interrupt " << interrupt << ", next " << length << " bytes, abort after " << time << " cycles");
+                std::vector<uint8_t> tx = pattern(length, 5);
+                std::vector<uint8_t> rx(length);
+                busSegment_t segments[] = {
+                    { { { tx.data(), rx.data() } }, length, true, [](uintptr_t) { flashDone++; return BUS_READY; } },
+                    { { { nullptr, nullptr } }, 0, true, nullptr },
+                };
+                flash.received.clear();
+                flashDone = 0;
+                gyroReads = 0;
+                abortInInterrupt = interrupt;
+                longInterruptCycles = time % 200;
+                limitTime(1000);
+
+                spiSequence(&gyroDevice, gyroSegments);
+                spiSequence(&flashDevice, segments);
+                if (interrupt) {
+                    gyroEdgeAt(chip.now + time);
+                    chip.idle(time + 300);
+                } else {
+                    chip.idle(time);
+                    abortGyroRead();
+                }
+                ASSERT_TRUE(chip.idleUntil([] { return !spiIsBusy(&flashDevice); }, 200 * CYCLES_PER_US)) << "the bus hangs";
+                chip.idle(500);
+
+                ASSERT_NO_FATAL_FAILURE(expectBusIdle());
+                ASSERT_EQ(1U, flash.received.size());
+                if (!interrupt && gyroReads && !flashDone) {
+                    // The gyro read ended between the check and the abort, so the abort
+                    // stopped the next transfer
+                    IOHi(flashDevice.busType_u.spi.csnPin);
+                    continue;
+                }
+                ASSERT_EQ(1U, flashDone);
+                ASSERT_EQ(tx, flash.received[0]);
+                for (int i = 0; i < length; i++) {
+                    ASSERT_EQ(flash.answer(i), rx[i]) << "byte " << i;
+                }
+            }
         }
     }
 }

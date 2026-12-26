@@ -241,8 +241,8 @@ class LedStripTest : public SystemTest, public ::testing::WithParamInterface<int
 protected:
     void SetUp() override
     {
-        chip.unknowns.spiTriggerIsLevel = GetParam() & 1;
-        chip.unknowns.spiTriggerAtLevel = GetParam() & 2;
+        chip.unknowns.spiTrigger = (Unknowns::Trigger)(GetParam() / 2);
+        chip.unknowns.spiTriggerAtLevel = GetParam() & 1;
         chip.spi[3].isLedStrip = true;
         systemInit();
         EXTIInit();
@@ -296,7 +296,7 @@ protected:
 
 unsigned LedStripTest::holdCycles;
 
-INSTANTIATE_TEST_CASE_P(Unknowns, LedStripTest, ::testing::Range(0, 4));
+INSTANTIATE_TEST_CASE_P(Unknowns, LedStripTest, ::testing::Range(0, 6));
 
 // Another interrupt comes at any time of the start and holds the CPU
 TEST_P(LedStripTest, InterruptAtAnyTime)

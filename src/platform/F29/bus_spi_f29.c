@@ -61,15 +61,17 @@
 #define SPI_DMA_MAX_LENGTH      512
 #define SPI_DMA_THRESHOLD       8
 
-// The TRM does not say if the DMA trigger of a FIFO level is a level or an edge. An edge
-// can come in the middle of a burst, and then one more burst follows at once. No edge
-// comes if the FIFO does not cross its level, because DMA was late. These numbers leave
-// room for both:
-// - Transmit: a burst always lifts the FIFO above the level, and level + 2 bursts - 1 fit.
-// - Receive: level - (2 bursts - 1) is not negative. DMA can be 4 words late, that is
-//   1.28 us at 25 MHz.
+// The TRM does not say if the DMA trigger of a FIFO level is a level or an edge, and if a
+// level stays stored after the start of a burst. So one more burst can follow at once.
+// And no edge comes if the FIFO does not cross its level, because DMA was late. These
+// numbers leave room for each case:
+// - Transmit: a burst always lifts the FIFO above the level, and level + 2 bursts fit.
+//   If DMA is late, the port only waits.
+// - Receive: level - 2 bursts is not negative. DMA can be 4 words late, that is 1.28 us
+//   at 25 MHz.
 #define SPI_DMA_TX_LEVEL        SPI_FIFO_TX1
-#define SPI_DMA_TX_BURST_WORDS  8
+#define SPI_DMA_TX_PREFILL      8
+#define SPI_DMA_TX_BURST_WORDS  4
 #define SPI_DMA_RX_LEVEL        8
 #define SPI_DMA_RX_BURST_WORDS  4
 
@@ -102,6 +104,9 @@ typedef struct spiDmaBuffer_s {
 } spiDmaBuffer_t;
 
 static DMA_DATA_ZERO_INIT spiDmaBuffer_t spiDmaBuffer[SPIDEV_COUNT];
+
+// From the start of a transfer until its interrupt or an abort
+static volatile bool spiDmaActive[SPIDEV_COUNT];
 #endif
 
 static inline uint32_t spiBase(const extDevice_t *dev)
@@ -241,7 +246,8 @@ FAST_CODE void spiInternalStartDMA(const extDevice_t *dev)
     const uint32_t base = spiBase(dev);
     const uint32_t rxChannel = f29DmaChannelBase(bus->dmaRx);
     const uint32_t txChannel = f29DmaChannelBase(bus->dmaTx);
-    spiDmaBuffer_t *buffer = &spiDmaBuffer[spiDeviceByInstance(bus->busType_u.spi.instance)];
+    const spiDevice_e device = spiDeviceByInstance(bus->busType_u.spi.instance);
+    spiDmaBuffer_t *buffer = &spiDmaBuffer[device];
 
     const volatile busSegment_t *segment = bus->curSegment;
     const uint8_t *txData = segment->u.buffers.txData;
@@ -251,7 +257,7 @@ FAST_CODE void spiInternalStartDMA(const extDevice_t *dev)
     // all of it. In a longer one the CPU sends enough words first to leave whole
     // bursts for DMA.
     const bool fits = len <= SPI_FIFO_DEPTH;
-    const int prefill = fits ? len : SPI_DMA_TX_BURST_WORDS + len % SPI_DMA_TX_BURST_WORDS;
+    const int prefill = fits ? len : SPI_DMA_TX_PREFILL + len % SPI_DMA_TX_BURST_WORDS;
     const SPI_RxFIFOLevel rxLevel = (SPI_RxFIFOLevel)(fits ? len : SPI_DMA_RX_LEVEL);
 
     if (!fits) {
@@ -263,13 +269,12 @@ FAST_CODE void spiInternalStartDMA(const extDevice_t *dev)
 
     bus->dmaRx->userParam = (uint32_t)(uintptr_t)dev;
 
-    // No interrupt may come in between: the FIFO must not be empty before the transmit
-    // channel is ready, and the next transfer of the bus must not start before this
+    // No interrupt may come in between: the FIFO must not fall to its level before the
+    // transmit channel is ready, and the next transfer of the bus must not start before this
     // function has written its last register
     ATOMIC_BLOCK(NVIC_PRIO_MAX) {
-        // At level 0 the filled FIFO gives no trigger. The FIFO goes through the level
-        // that is set at the end after the channel is ready.
-        SPI_setFIFOInterruptLevel(base, SPI_FIFO_TX0, rxLevel);
+        spiDmaActive[device] = true;
+        SPI_setFIFOInterruptLevel(base, SPI_DMA_TX_LEVEL, rxLevel);
 
         const int rxBurst = fits ? len : SPI_DMA_RX_BURST_WORDS;
         DMA_configAddresses(rxChannel, buffer->rx, (const void *)(uintptr_t)(base + SPI_O_RXBUF));
@@ -278,16 +283,19 @@ FAST_CODE void spiInternalStartDMA(const extDevice_t *dev)
         DMA_clearTriggerFlag(rxChannel);
         DMA_startChannel(rxChannel);
 
+        if (!fits) {
+            DMA_configAddresses(txChannel, (const void *)(uintptr_t)(base + SPI_O_TXBUF), &buffer->tx[prefill]);
+            DMA_configTransfer(txChannel, (len - prefill) / SPI_DMA_TX_BURST_WORDS, sizeof(uint16_t), 0);
+        }
+
         for (int i = 0; i < prefill; i++) {
             SPI_writeDataNonBlocking(base, txData ? SPI_TX_WORD(txData[i]) : SPI_IDLE_WORD);
         }
 
         if (!fits) {
-            DMA_configAddresses(txChannel, (const void *)(uintptr_t)(base + SPI_O_TXBUF), &buffer->tx[prefill]);
-            DMA_configTransfer(txChannel, (len - prefill) / SPI_DMA_TX_BURST_WORDS, sizeof(uint16_t), 0);
+            // The empty FIFO before has left a trigger
             DMA_clearTriggerFlag(txChannel);
             DMA_startChannel(txChannel);
-            SPI_setFIFOInterruptLevel(base, SPI_DMA_TX_LEVEL, rxLevel);
         }
     }
 }
@@ -300,7 +308,7 @@ FAST_CODE void spiInternalStopDMA(const extDevice_t *dev)
     if (bus->dmaRx && bus->dmaTx) {
         DMA_triggerSoftReset(f29DmaChannelBase(bus->dmaRx));
         DMA_triggerSoftReset(f29DmaChannelBase(bus->dmaTx));
-        NOP;
+        spiDmaActive[spiDeviceByInstance(bus->busType_u.spi.instance)] = false;
     }
 }
 
@@ -326,12 +334,16 @@ FAST_CODE static void spiRxIrqHandler(dmaChannelDescriptor_t *descriptor)
 
     busDevice_t *bus = dev->bus;
 
-    // The interrupt of an aborted transfer can still come, also during the next one
-    if (bus->curSegment == (busSegment_t *)BUS_SPI_FREE || DMA_getRunStatusFlag(f29DmaChannelBase(bus->dmaRx))) {
+    const spiDevice_e device = spiDeviceByInstance(bus->busType_u.spi.instance);
+
+    // The interrupt of an aborted transfer can still come: before the next transfer starts,
+    // or, after an abort in another interrupt, while the next transfer runs
+    if (!spiDmaActive[device] || DMA_getRunStatusFlag(f29DmaChannelBase(bus->dmaRx))) {
         return;
     }
+    spiDmaActive[device] = false;
 
-    const spiDmaBuffer_t *buffer = &spiDmaBuffer[spiDeviceByInstance(bus->busType_u.spi.instance)];
+    const spiDmaBuffer_t *buffer = &spiDmaBuffer[device];
     const volatile busSegment_t *segment = bus->curSegment;
     uint8_t *rxData = segment->u.buffers.rxData;
     const int len = segment->len & BUS_SEGMENT_LEN_LENGTH_MASK;
