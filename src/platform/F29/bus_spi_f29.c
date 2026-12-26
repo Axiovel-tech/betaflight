@@ -25,6 +25,8 @@
 
 #ifdef USE_SPI
 
+#include "build/atomic.h"
+
 #include "common/maths.h"
 #include "common/utils.h"
 
@@ -56,9 +58,20 @@
 #endif
 
 #define SPI_FIFO_DEPTH          16
-#define SPI_DMA_BURST_WORDS     8
 #define SPI_DMA_MAX_LENGTH      512
 #define SPI_DMA_THRESHOLD       8
+
+// The TRM does not say if the DMA trigger of a FIFO level is a level or an edge. An edge
+// can come in the middle of a burst, and then one more burst follows at once. No edge
+// comes if the FIFO does not cross its level, because DMA was late. These numbers leave
+// room for both:
+// - Transmit: a burst always lifts the FIFO above the level, and level + 2 bursts - 1 fit.
+// - Receive: level - (2 bursts - 1) is not negative. DMA can be 4 words late, that is
+//   1.28 us at 25 MHz.
+#define SPI_DMA_TX_LEVEL        SPI_FIFO_TX1
+#define SPI_DMA_TX_BURST_WORDS  8
+#define SPI_DMA_RX_LEVEL        8
+#define SPI_DMA_RX_BURST_WORDS  4
 
 // The FIFO takes 16-bit words. A byte to send is in the upper half, a received
 // byte is in the lower half (TRM SPRUJ79C 37.3.4).
@@ -132,6 +145,10 @@ void f29SpiStart(spiDevice_e device)
     };
     const uint32_t base = F29_BASE(spiHardware[device].reg);
 
+#ifdef USE_DMA
+    // An old transfer could still write to the FIFO
+    f29DmaInit();
+#endif
     f29EnablePeripheralClock(clock[device]);
     SPI_disableModule(base);
     SPI_enableFIFO(base);
@@ -211,6 +228,13 @@ FAST_CODE void spiInternalInitStream(const extDevice_t *dev, volatile busSegment
 
 #ifdef USE_DMA
 
+// Receive bursts of a transfer that does not fit into the FIFO. The last trigger comes with
+// SPI_DMA_RX_LEVEL words in the FIFO, so 4 to 7 words stay there for spiRxIrqHandler().
+static inline int spiDmaRxBursts(int len)
+{
+    return (len - SPI_DMA_RX_LEVEL) / SPI_DMA_RX_BURST_WORDS + 1;
+}
+
 FAST_CODE void spiInternalStartDMA(const extDevice_t *dev)
 {
     busDevice_t *bus = dev->bus;
@@ -224,42 +248,47 @@ FAST_CODE void spiInternalStartDMA(const extDevice_t *dev)
     const int len = segment->len & BUS_SEGMENT_LEN_LENGTH_MASK;
 
     // A segment that fits into the FIFO is one receive burst, and the CPU writes
-    // all of it. In a longer one DMA moves bursts of 8 words. The CPU then sends
-    // enough words first to leave whole bursts, and spiRxIrqHandler() reads the
-    // words after the last whole receive burst.
+    // all of it. In a longer one the CPU sends enough words first to leave whole
+    // bursts for DMA.
     const bool fits = len <= SPI_FIFO_DEPTH;
-    const int rxBurst = fits ? len : SPI_DMA_BURST_WORDS;
-    const int prefill = fits ? len : SPI_DMA_BURST_WORDS + len % SPI_DMA_BURST_WORDS;
-
-    bus->dmaRx->userParam = (uint32_t)(uintptr_t)dev;
-
-    // Bursts of 8 words need a transmit level of 8 (TRM SPRUJ79C 37.3.8.1). The TRM
-    // does not say if the trigger is a level or an edge. So the level stays at 0
-    // until the channel is ready, and the change to 8 gives the first trigger in
-    // both cases.
-    SPI_setFIFOInterruptLevel(base, SPI_FIFO_TX0, (SPI_RxFIFOLevel)rxBurst);
-
-    DMA_configAddresses(rxChannel, buffer->rx, (const void *)(uintptr_t)(base + SPI_O_RXBUF));
-    DMA_configBurst(rxChannel, rxBurst * sizeof(uint16_t), 0, sizeof(uint16_t));
-    DMA_configTransfer(rxChannel, len / rxBurst, 0, sizeof(uint16_t));
-    DMA_clearTriggerFlag(rxChannel);
-    DMA_startChannel(rxChannel);
-
-    for (int i = 0; i < prefill; i++) {
-        SPI_writeDataNonBlocking(base, txData ? SPI_TX_WORD(txData[i]) : SPI_IDLE_WORD);
-    }
+    const int prefill = fits ? len : SPI_DMA_TX_BURST_WORDS + len % SPI_DMA_TX_BURST_WORDS;
+    const SPI_RxFIFOLevel rxLevel = (SPI_RxFIFOLevel)(fits ? len : SPI_DMA_RX_LEVEL);
 
     if (!fits) {
         for (int i = prefill; i < len; i++) {
             buffer->tx[i] = txData ? SPI_TX_WORD(txData[i]) : SPI_IDLE_WORD;
         }
         f29MemoryBarrierAt((const volatile uint32_t *)((uintptr_t)&buffer->tx[len - 1] & ~3U));
+    }
 
-        DMA_configAddresses(txChannel, (const void *)(uintptr_t)(base + SPI_O_TXBUF), &buffer->tx[prefill]);
-        DMA_configTransfer(txChannel, (len - prefill) / SPI_DMA_BURST_WORDS, sizeof(uint16_t), 0);
-        DMA_clearTriggerFlag(txChannel);
-        DMA_startChannel(txChannel);
-        SPI_setFIFOInterruptLevel(base, SPI_FIFO_TX8, (SPI_RxFIFOLevel)rxBurst);
+    bus->dmaRx->userParam = (uint32_t)(uintptr_t)dev;
+
+    // No interrupt may come in between: the FIFO must not be empty before the transmit
+    // channel is ready, and the next transfer of the bus must not start before this
+    // function has written its last register
+    ATOMIC_BLOCK(NVIC_PRIO_MAX) {
+        // At level 0 the filled FIFO gives no trigger. The FIFO goes through the level
+        // that is set at the end after the channel is ready.
+        SPI_setFIFOInterruptLevel(base, SPI_FIFO_TX0, rxLevel);
+
+        const int rxBurst = fits ? len : SPI_DMA_RX_BURST_WORDS;
+        DMA_configAddresses(rxChannel, buffer->rx, (const void *)(uintptr_t)(base + SPI_O_RXBUF));
+        DMA_configBurst(rxChannel, rxBurst * sizeof(uint16_t), 0, sizeof(uint16_t));
+        DMA_configTransfer(rxChannel, fits ? 1 : spiDmaRxBursts(len), 0, sizeof(uint16_t));
+        DMA_clearTriggerFlag(rxChannel);
+        DMA_startChannel(rxChannel);
+
+        for (int i = 0; i < prefill; i++) {
+            SPI_writeDataNonBlocking(base, txData ? SPI_TX_WORD(txData[i]) : SPI_IDLE_WORD);
+        }
+
+        if (!fits) {
+            DMA_configAddresses(txChannel, (const void *)(uintptr_t)(base + SPI_O_TXBUF), &buffer->tx[prefill]);
+            DMA_configTransfer(txChannel, (len - prefill) / SPI_DMA_TX_BURST_WORDS, sizeof(uint16_t), 0);
+            DMA_clearTriggerFlag(txChannel);
+            DMA_startChannel(txChannel);
+            SPI_setFIFOInterruptLevel(base, SPI_DMA_TX_LEVEL, rxLevel);
+        }
     }
 }
 
@@ -267,9 +296,11 @@ FAST_CODE void spiInternalStopDMA(const extDevice_t *dev)
 {
     busDevice_t *bus = dev->bus;
 
+    // Not DMA_stopChannel(): after a halt the next start goes on with the old transfer
     if (bus->dmaRx && bus->dmaTx) {
-        DMA_stopChannel(f29DmaChannelBase(bus->dmaRx));
-        DMA_stopChannel(f29DmaChannelBase(bus->dmaTx));
+        DMA_triggerSoftReset(f29DmaChannelBase(bus->dmaRx));
+        DMA_triggerSoftReset(f29DmaChannelBase(bus->dmaTx));
+        NOP;
     }
 }
 
@@ -278,8 +309,11 @@ void spiInternalAbortDMA(const extDevice_t *dev)
     const uint32_t base = spiBase(dev);
 
     spiInternalStopDMA(dev);
+    // This also stops the word that the port shifts at the moment
+    SPI_disableModule(base);
     SPI_resetTxFIFO(base);
     SPI_resetRxFIFO(base);
+    SPI_enableModule(base);
 }
 
 FAST_CODE static void spiRxIrqHandler(dmaChannelDescriptor_t *descriptor)
@@ -291,13 +325,19 @@ FAST_CODE static void spiRxIrqHandler(dmaChannelDescriptor_t *descriptor)
     }
 
     busDevice_t *bus = dev->bus;
+
+    // The interrupt of an aborted transfer can still come, also during the next one
+    if (bus->curSegment == (busSegment_t *)BUS_SPI_FREE || DMA_getRunStatusFlag(f29DmaChannelBase(bus->dmaRx))) {
+        return;
+    }
+
     const spiDmaBuffer_t *buffer = &spiDmaBuffer[spiDeviceByInstance(bus->busType_u.spi.instance)];
     const volatile busSegment_t *segment = bus->curSegment;
     uint8_t *rxData = segment->u.buffers.rxData;
     const int len = segment->len & BUS_SEGMENT_LEN_LENGTH_MASK;
-    const int dmaLen = len <= SPI_FIFO_DEPTH ? len : len - len % SPI_DMA_BURST_WORDS;
+    const int dmaLen = len <= SPI_FIFO_DEPTH ? len : spiDmaRxBursts(len) * SPI_DMA_RX_BURST_WORDS;
 
-    // At most 7 words are left and the hardware already shifts them. The clock
+    // At most 7 words are left, and the hardware has them or already shifts them. The clock
     // comes from this device, so they always arrive.
     for (int i = dmaLen; i < len; i++) {
         const uint16_t word = SPI_readDataBlockingFIFO(spiBase(dev));
@@ -370,7 +410,22 @@ FAST_CODE void spiSequenceStart(const extDevice_t *dev)
     }
 #endif
 
+    busSegment_t *endSegment = (busSegment_t *)bus->curSegment;
+    while (endSegment->len) {
+        endSegment++;
+    }
+
     spiProcessSegmentsPolled(dev);
+
+    // An interrupt can link a transfer after that function has looked for one and before
+    // it marks the bus as free. Nothing else would start this transfer.
+    const extDevice_t *linkedDev = endSegment->u.link.dev;
+    if (linkedDev) {
+        busSegment_t *linkedSegments = (busSegment_t *)endSegment->u.link.segments;
+        endSegment->u.link.dev = NULL;
+        endSegment->u.link.segments = NULL;
+        spiSequence(linkedDev, linkedSegments);
+    }
 }
 
 #ifdef USE_DMA
@@ -418,7 +473,7 @@ void spiInitBusDMA(void)
         const uint32_t rxChannel = f29DmaChannelBase(bus->dmaRx);
 
         DMA_configMode(txChannel, triggers[device].tx, mode);
-        DMA_configBurst(txChannel, SPI_DMA_BURST_WORDS * sizeof(uint16_t), sizeof(uint16_t), 0);
+        DMA_configBurst(txChannel, SPI_DMA_TX_BURST_WORDS * sizeof(uint16_t), sizeof(uint16_t), 0);
         DMA_enableTrigger(txChannel);
 
         DMA_configMode(rxChannel, triggers[device].rx, mode);

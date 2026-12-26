@@ -1457,6 +1457,8 @@ $(CH32_LIB_DIR)/.git:
 test-ch32: | $(CH32_LIB_DIR)/.git
 	$(V1) python3 -B ch32h415/regression.py
 
+include f29h85x/f29h85x.mk
+
 test_include_dirs  = $1 $(TEST_DIR) $(USER_DIR) $(MAVLINK_LIB_DIR)
 test_cflags	   = $(addprefix -I,$(call test_include_dirs,$1))
 
