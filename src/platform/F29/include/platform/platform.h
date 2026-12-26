@@ -94,9 +94,10 @@ typedef struct { uint32_t reg; } TIM_ICInitTypeDef;
 #define UART_RX_BUFFER_ATTRIBUTE
 
 // Program-optimised RAM has no wait states for fetches (datasheet SPRSP93E,
-// memory map). The start-up code copies this section from flash.
+// memory map). The start-up code copies this section from flash. There is room for the
+// functions too that other platforms leave in flash. The linker script adds more of them.
 #define FAST_CODE                       __attribute__((section(".TI.ramfunc")))
-#define FAST_CODE_NOINLINE              __attribute__((noinline))
+#define FAST_CODE_NOINLINE              FAST_CODE __attribute__((noinline))
 #define FAST_IRQ_HANDLER                FAST_CODE
 
 // All data is in data-optimised RAM, which the DMA controllers can reach.

@@ -38,7 +38,56 @@ SECTIONS
 
     /* palign() on .text would prevent the split over two memories */
     .text         : {} >> FLASH0 | FLASH1
-    .TI.ramfunc   : {} LOAD = FLASH1, RUN = CPA, table(BINIT), palign(16)
+    /*
+     * FAST_CODE, and the functions of common code and libraries that run in each gyro or
+     * PID loop but have no such attribute. A name that is not in the image has no effect.
+     *
+     * Never add memcpy() or memset(): the start-up code calls them to fill this memory.
+     */
+    .TI.ramfunc   :
+    {
+        *(.TI.ramfunc)
+
+        /* gyro interrupt, SPI and DMA */
+        *(.text.*ExtiHandler) *(.text.*IntCallback) *(.text.*Intcallback) *(.text.*DmaCallback)
+        *(.text.*GyroRead*)
+        *(.text.spiSequence) *(.text.spiDeviceByInstance)
+        *(.text.SPI_setConfig) *(.text.UART_writeCharNonBlocking)
+        *(.text.DMA_configAddresses) *(.text.DMA_configBurst) *(.text.DMA_configTransfer)
+
+        /* gyro and filters */
+        *(.text.applyRotationMatrix) *(.text.alignSensorViaRotation)
+        *(.text.pt1FilterUpdateCutoff) *(.text.pt3FilterUpdateCutoff) *(.text.pt1FilterGainFromDelay)
+        *(.text.quickMedianFilter7) *(.text.fapplyDeadband) *(.text.scaleRangef)
+        *(.text.sin_approx) *(.text.cos_approx) *(.text.sincosf_approx)
+        *(.text.isDynNotchActive) *(.text.getMotorFrequencyHz) *(.text.getMinMotorFrequencyHz)
+        *(.text.gyroAbsRateDps) *(.text.gyroOverflowDetected) *(.text.gyroYawSpinDetected)
+
+        /* RC command, PID and mixer */
+        *(.text.shouldUpdateSmoothing) *(.text.isRxReceivingSignal) *(.text.applyActualRates)
+        *(.text.getSetpointRate) *(.text.getFeedforward) *(.text.getRcDeflection)
+        *(.text.getRcDeflectionAbs) *(.text.getMaxRcDeflectionAbs)
+        *(.text.pidUpdateTpaFactor) *(.text.pidUpdateAntiGravityThrottleFilter)
+        *(.text.pidApplyThrustLinearization) *(.text.pidCompensateThrustLinearization)
+        *(.text.dynLpfGyroUpdate) *(.text.dynLpfDTermUpdate) *(.text.dynLpfCutoffFreq) *(.text.dynThrottle)
+        *(.text.getBatterySagCellVoltage) *(.text.getCosTiltAngle) *(.text.areMotorsSaturated)
+        *(.text.getAltitudeCmControl) *(.text.getAutopilotThrottle) *(.text.autopilotThrottleValid)
+        *(.text.autopilotIsLanding) *(.text.autopilotYawControlActive) *(.text.isBelowLandingAltitude)
+        *(.text.isLaunchControlActive) *(.text.isAirmodeEnabled) *(.text.isCrashFlipModeActive)
+        *(.text.isFixedWing) *(.text.isUsingSticksForArming) *(.text.resetYawAxis) *(.text.wasThrottleRaised)
+        *(.text.IS_RC_MODE_ACTIVE) *(.text.bitArrayGet) *(.text.featureIsEnabled) *(.text.sensors)
+        *(.text.failsafeIsActive)
+
+        /* motor link */
+        *(.text.writeMotors) *(.text.motorWriteAll) *(.text.getMotorCount) *(.text.isMotorProtocolDshot)
+
+        /* scheduler */
+        *(.text.getTask) *(.text.getTaskDeltaTimeUs) *(.text.schedulerGetCycleTimeMultiplier)
+        *(.text.getAverageSystemLoadPercent) *(.text.gyroActiveDev) *(.text.millis)
+
+        /* compiler and C library */
+        *(.text.__udivsi3) *(.text.__divsi3) *(.text.__div_u64_u32) *(.text.rintf)
+    } LOAD = FLASH1, RUN = CPA, table(BINIT), palign(16)
     .binit        : {} > FLASH1, palign(16)
     .cinit        : {} > FLASH1, palign(16)
     .const        : {} > FLASH1, palign(16)
