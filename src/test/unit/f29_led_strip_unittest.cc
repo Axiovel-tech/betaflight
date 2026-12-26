@@ -38,6 +38,7 @@ extern "C" {
 #include "f29/spi.h"
 
 uint32_t SystemCoreClock = 200000000;
+uint8_t atomic_BASEPRI;
 volatile bool ws2811LedDataTransferInProgress;
 spiDevice_t spiDevice[SPIDEV_COUNT];
 }

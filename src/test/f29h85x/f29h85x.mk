@@ -12,7 +12,7 @@ F29_CC         ?= gcc
 F29_CXX        ?= g++
 F29_OBJCOPY    ?= objcopy
 
-F29_TESTS := spi
+F29_TESTS := spi uart system
 
 F29_CXX_SRC := \
             ../platform/F29/adc_f29.c \

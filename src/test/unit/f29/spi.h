@@ -27,7 +27,7 @@
 
 typedef enum { SPI_PROT_POL0PHA1 = 1 } SPI_TransferProtocol;
 typedef enum { SPI_MODE_CONTROLLER = 1 } SPI_Mode;
-typedef enum { SPI_FIFO_TX0 = 0, SPI_FIFO_TX8 = 8 } SPI_TxFIFOLevel;
+typedef enum { SPI_FIFO_TX0 = 0, SPI_FIFO_TX1 = 1 } SPI_TxFIFOLevel;
 typedef enum { SPI_FIFO_RX16 = 16 } SPI_RxFIFOLevel;
 
 #define SPI_O_TXBUF 0x10
