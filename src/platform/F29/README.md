@@ -4,7 +4,8 @@ Betaflight runs on CPU3 of the F29H85x. Another program on CPU1 starts the devic
 drives the motors. This directory has no code of that program. Both sides share only
 `av32_if.h`. The link to it and the motor driver are in `platform/common/motor_link`, because SITL uses them too.
 
-**State: this port builds and links. It has not run on hardware.**
+**State: this port builds and links, and its drivers pass tests with a model of the chip on a PC. It has not run
+on hardware.**
 
 Document names: TRM = SPRUJ79C, datasheet = SPRSP93E, CPU guide = SPRUIY2A, errata = SPRZ569F.
 
@@ -40,15 +41,17 @@ Pins: `PA0` is GPIO0, `PB0` is GPIO32, `PG31` is GPIO223. GPIO224 and above have
 
 - Set flash bank mode 2, the boot address `0x10401000` and the NMI vector `0x10401040` of CPU3.
 - Set the PLL, and let CPU3 read its registers.
-- Set `CPUSEL` of the peripherals that CPU3 uses (SPI, UART, RTDMA) to CPU3. Then a reset of CPU3 also resets
-  them, and CPU3 starts their clocks itself: each CPU has its own clock gates (TRM 2.6.3.3). Do this before
-  each start of CPU3, and leave its `PCLKCR` registers unlocked.
+- Set `CPUSEL` of the peripherals that CPU3 uses (SPI, UART, RTDMA) to CPU3. CPU3 starts their clocks itself:
+  each CPU has its own clock gates (TRM 2.6.3.3). Do this before each start of CPU3, and leave its `PCLKCR`
+  registers unlocked.
 - Set direction, multiplexer, pull-up, qualification and inversion of all pins. Let CPU3 write its outputs.
   CPU3 writes the direction of its outputs again, because the manual does not say clearly to which CPU that
   register belongs. So CPU1 must not change a direction after it has started CPU3.
 - Connect the pins of the external interrupts with the input crossbar.
 - Give CPU3 one RTDMA controller, with access to CDA RAM and to the SPI ports. For RTDMA2, first switch off the
   lockstep of the two controllers, which is on after a reset (TRM 12.9.1.1).
+- Set the wait states of CPU3's flash interface (3 at 200 MHz, datasheet table 6-6), and switch on its prefetch
+  and caches.
 - Switch off the prefetch of CPU3's flash interface before a reset of CPU3 alone. With the prefetch on, such a
   reset can cause an NMI (errata), and the NMI handler here resets again.
 - Give LINK2 of CPU3 read, write and execute rights on CPA RAM, and read and write rights on CDA RAM.
@@ -58,6 +61,38 @@ Pins: `PA0` is GPIO0, `PB0` is GPIO32, `PG31` is GPIO223. GPIO224 and above have
 - Reset CPU3 when a message has the request `AV32_IF_REQ_RESTART_FC`.
 
 The last 4 KB of CDA RAM (`0x2014F000`) are free for the message boxes. The linker puts nothing there.
+
+## Fast code
+
+Almost the whole path from the gyro interrupt to the motor link runs from CPA RAM, so the flash hardly delays it.
+`FAST_CODE` and `FAST_CODE_NOINLINE` go there. Common code without such an attribute has its names in
+`link/f29h85x_cpu3.ld`. A new function in this path needs an entry there, or it runs from flash. About 11 KB
+of the 64 KB are free. Constant tables stay in flash.
+
+## Tests with a model of the chip
+
+    make -C src/test test-f29
+
+compiles the drivers of this directory and TI's driverlib with GCC for a PC (x86-64), against a model of the
+peripherals in `src/test/f29h85x`. The model follows the TRM and stops at an unknown address or a step that the
+TRM does not allow. An interrupt can come at each access to memory or a register. The tests need the SDK submodule,
+but not TI's compiler. The model does not show the CPU load, electrical effects, errors of the chip, or an error in
+the TRM. It covers the drivers only: not the start-up code, the memory barrier or the settings of CPU1.
+
+The gyro shares its SPI bus with the log flash if the board does so. A page of 256 bytes at 25 MHz then delays a
+gyro read by up to 88 us (in the model). No sample is lost at 8 kHz.
+
+## Open questions for the hardware
+
+The TRM does not answer these. The drivers work with each answer in the model.
+
+| Question | Shortest test |
+|---|---|
+| Is the DMA trigger of the SPI FIFO a level or an edge? | Set up a transmit channel while the FIFO is already below its level. Does it start? |
+| Does the transmit trigger come at the level, or below it? | Level 1 and exactly one word in the FIFO, at a slow SPI clock. Does the DMA run before this word leaves the FIFO? |
+| Does a UART event from before the clear of `UART_GLB_INT_FLG` give an interrupt? | Loop-back: let a receive event come in the handler of a transmit event, clear only the flag, and return |
+| Does a reset of CPU3 alone reset its SPI, UART and RTDMA? | Reset CPU3 in a long transfer and read `SPIBRR` before the first setup |
+| Do wrong check bits in `WDCR` reset while the watchdog is off? | Write 0 with `WDDIS` set |
 
 ## Memory barrier
 
